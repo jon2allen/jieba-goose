@@ -276,43 +276,67 @@ coro fn segments(s: u8[:], d: const u8[:] = DICT_BIN) yield u8[:] {
 
 // ------------------------------------------------------------- line wrap ---
 
-// Kinsoku: these may not start a line.
+// Kinsoku: closing punctuation and brackets that may not start a wrapped line.
 fn is_no_line_start(cp: i64) -> bool {
     cp == 0xFF0C || cp == 0x3002 || cp == 0x3001 || cp == 0xFF1B || cp == 0xFF1A ||
-    cp == 0xFF1F || cp == 0xFF01 || cp == 0xFF09 || cp == 0x300A || cp == 0x300D
+    cp == 0xFF1F || cp == 0xFF01 || cp == 0xFF09 || cp == 0x300B || cp == 0x3009 ||
+    cp == 0x300D || cp == 0x300F || cp == 0x3011 || cp == 0x3015 || cp == 0x201D ||
+    cp == 0x2019
 }
 
-// Greedy wrap at `cols` display columns, breaking only at code point
-// boundaries and never before a kinsoku char.
-fn each_line<F>(s: u8[:], cols: i64) {
+// Greedy segment-aware wrap at `cols` display columns, keeping segmented words
+// together when they fit on a line and attaching kinsoku closing punctuation
+// rather than letting it start a new line.
+fn each_line<F>(s: u8[:], cols: i64, d: const u8[:]) {
     var start = 0;
+    var cur = 0;
     var w: i64 = 0;
-    var i = 0;
-    while i < s.len {
-        let cp, n = decode_utf8(s[i..]);
-        if cp == 10 {
-            F(s[start..i]);
-            i += n;
-            start = i;
+    each_segment(s, d) { seg =>
+        let seg_len = seg.len;
+        if (seg_len == 1 && seg[0] == '\n') || (seg_len == 2 && seg[0] == '\r' && seg[1] == '\n') {
+            F(s[start..cur]);
+            cur += seg_len;
+            start = cur;
             w = 0;
         } else {
-            let cw = char_width(cp);
-            if w + cw > cols && i > start {
-                // never break before a kinsoku char: extend line by one char
-                let cp2, n2 = decode_utf8(s[i..]);
-                if is_no_line_start(cp2) && w + cw + char_width(cp2) <= cols + char_width(cp2) {
-                    w += cw + char_width(cp2);
-                    i += n + n2;
-                } else {
-                    F(s[start..i]);
-                    start = i;
+            let cp0, n0 = decode_utf8(seg);
+            let sw = display_width(seg);
+            if cur > start && is_no_line_start(cp0) {
+                cur += seg_len;
+                w += sw;
+            } else if w + sw <= cols {
+                cur += seg_len;
+                w += sw;
+            } else {
+                if cur > start {
+                    F(s[start..cur]);
+                    start = cur;
                     w = 0;
                 }
-            } else {
-                w += cw;
-                i += n;
+                if sw <= cols {
+                    cur += seg_len;
+                    w = sw;
+                } else {
+                    var p = 0;
+                    while p < seg_len {
+                        let cp, n = decode_utf8(seg[p..]);
+                        let cw = char_width(cp);
+                        if w + cw > cols && cur > start {
+                            F(s[start..cur]);
+                            start = cur;
+                            w = 0;
+                        }
+                        cur += n;
+                        w += cw;
+                        p += n;
+                    }
+                }
             }
         }
-    }
+    };
     if start < s.len { F(s[start..]); }
+}
+
+fn each_line<F>(s: u8[:], cols: i64) {
+    each_line(s, cols, DICT_BIN) { line => F(line); };
 }
