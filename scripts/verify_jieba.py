@@ -1,53 +1,135 @@
 #!/usr/bin/env python3
-# Phase 4 verification: 100% token parity between Goose cjk::each_segment
-# and jieba.lcut(text, HMM=False), per hanzi_goose_plan_2.md.
-# Uses the vendored jieba source at hanzi/jieba.
-import subprocess, sys, os
+# Phase 4 verification: 100% token parity between BOTH Goose cjk::each_segment
+# and cjk::segments (coroutine) vs jieba.lcut(text, HMM=False), across default
+# dict.txt and extra_dict/dict.txt.big, per hanzi_goose_plan_2.md.
+import os, shutil, subprocess, sys, tempfile
+
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HANZI = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(HANZI, 'jieba'))
+ROOT = os.path.dirname(HANZI)
+VENDORED_JIEBA = os.path.join(HANZI, 'jieba')
+if os.path.isdir(VENDORED_JIEBA):
+    sys.path.insert(0, VENDORED_JIEBA)
 import jieba  # noqa: E402
 
-def goose_tokens(path):
-    out = subprocess.run(
-        ['goose', 'run', os.path.join(HANZI, 'test_segment.goose'), '--', path],
-        capture_output=True, text=True, check=True).stdout
-    seg = out.split('--- each_segment ---')[1].split('--- coro')[0]
+jieba.setLogLevel(60)
+
+def find_goose():
+    exe = 'goose.exe' if os.name == 'nt' else 'goose'
+    for sub in (('build', 'Release'), ('build', 'RelWithDebInfo'), ('build',), ('build', 'Debug')):
+        cand = os.path.join(ROOT, *sub, exe)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which('goose')
+    if found:
+        return found
+    raise RuntimeError('cannot find goose compiler binary; build it under build/ first')
+
+def unescape_token(s):
+    out = []
+    i = 0
+    while i < len(s):
+        if s[i] == '\\' and i + 1 < len(s):
+            nxt = s[i + 1]
+            if nxt == 'n':
+                out.append('\n')
+            elif nxt == 'r':
+                out.append('\r')
+            elif nxt == '\\':
+                out.append('\\')
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return ''.join(out)
+
+def parse_section(block):
     toks = []
-    for line in seg.splitlines()[1:]:
+    for line in block.splitlines():
         if line.endswith('|'):
-            line = line[:-1]
-        if line:
-            toks.append(line.replace('\\n', '\n').replace('\\r', '\r'))
+            toks.append(unescape_token(line[:-1]))
     return toks
 
+def goose_tokens(goose_bin, path, dict_bin=None):
+    cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_segment.goose'), '--', path]
+    if dict_bin:
+        cmd.append(dict_bin)
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    after_each = out.split('--- each_segment ---\n', 1)[1]
+    each_part, coro_part = after_each.split('--- coro segments ---\n', 1)
+    return parse_section(each_part), parse_section(coro_part)
+
+def report_mismatch(label, want, got):
+    print(f'  [{label}] MISMATCH ({len(want)} vs {len(got)} tokens)')
+    for i, (a, b) in enumerate(zip(want, got)):
+        if a != b:
+            print(f'    first diff at {i}: jieba={a!r} goose={b!r}')
+            break
+    if len(want) != len(got):
+        print(f'    jieba tail: {want[len(got):][:8]}')
+        print(f'    goose tail: {got[len(want):][:8]}')
+
+def check_case(goose_bin, tok_fn, name, path, dict_bin=None):
+    text = open(path, encoding='utf-8', newline='').read()
+    want = list(tok_fn(text))
+    got_each, got_coro = goose_tokens(goose_bin, path, dict_bin)
+    ok_each = (want == got_each)
+    ok_coro = (want == got_coro)
+    status = 'MATCH' if (ok_each and ok_coro) else 'DIFF'
+    print(f'{name}: {status} ({len(want)} tokens; each={ok_each}, coro={ok_coro})')
+    if not ok_each:
+        report_mismatch('each_segment', want, got_each)
+    if not ok_coro:
+        report_mismatch('coro segments', want, got_coro)
+    return ok_each and ok_coro
+
 def main():
-    tests = [
-        os.path.join(HANZI, 'chun_wang.txt'),
-        os.path.join(HANZI, 'deng_gao.txt'),
-        os.path.join(HANZI, 'mixed.txt'),
-    ]
-    if not os.path.exists(tests[2]):
-        with open(tests[2], 'w', encoding='utf-8') as f:
-            f.write('今天天气真好，Python3.12 released at 100% C++ speed\n'
-                    'AT&T and T恤 B超 A股 mixed 𠮷𰻞 test\r\nsecond line\n')
+    goose_bin = find_goose()
     ok = True
-    for t in tests:
-        text = open(t, encoding='utf-8', newline='').read()
-        want = list(jieba.lcut(text, HMM=False))
-        got = goose_tokens(t)
-        match = want == got
-        ok &= match
-        print(f'{os.path.basename(t)}: {"MATCH" if match else "DIFF"} ({len(want)} vs {len(got)} tokens)')
-        if not match:
-            for i, (a, b) in enumerate(zip(want, got)):
-                if a != b:
-                    print(f'  first diff at {i}: jieba={a!r} goose={b!r}')
-                    break
-            if len(want) != len(got):
-                print(f'  jieba tail: {want[len(got):][:8]}')
-                print(f'  goose tail: {got[len(want):][:8]}')
+
+    base_files = [
+        ('chun_wang.txt', os.path.join(HANZI, 'chun_wang.txt')),
+        ('deng_gao.txt', os.path.join(HANZI, 'deng_gao.txt')),
+        ('mixed.txt', os.path.join(HANZI, 'mixed.txt')),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        synthetic = [
+            ('empty.txt', ''),
+            ('simplified_prose.txt',
+             '南京市长江大桥欢迎您！研究生命的起源，乒乓球拍卖完了。\n'
+             '他说的确实在理，结合成分子时要注意北京大学和清华大学。\n'),
+            ('coro_batch_ascii_128.txt', '今天' * 127 + 'abc123' + '今天天气真好'),
+            ('coro_batch_long_240.txt', '自然语言处理' * 120 + 'Python3.12' + '山河草木'),
+            ('crlf_and_slashes.txt', 'C:\\new\\road\r\n  \u3000\rx\n𠮷𰻞𠀀\n'),
+        ]
+        all_cases = list(base_files)
+        for fname, content in synthetic:
+            p = os.path.join(tmp, fname)
+            with open(p, 'w', encoding='utf-8', newline='') as f:
+                f.write(content)
+            all_cases.append((fname, p))
+
+        print('=== Default dict.txt (HMM=False) ===')
+        for name, path in all_cases:
+            ok &= check_case(goose_bin, lambda s: jieba.lcut(s, HMM=False), name, path)
+
+        big_dict_txt = os.path.join(VENDORED_JIEBA, 'extra_dict', 'dict.txt.big')
+        if os.path.isfile(big_dict_txt):
+            print('=== Traditional-capable dict.txt.big (HMM=False) ===')
+            big_bin = os.path.join(tmp, 'dict_big.bin')
+            subprocess.run(
+                [sys.executable, os.path.join(HERE, 'gen_dict.py'), '--dict', big_dict_txt, '-o', big_bin],
+                check=True, capture_output=True, text=True)
+            tok_big = jieba.Tokenizer(big_dict_txt)
+            tok_big.initialize()
+            for name, path in base_files:
+                ok &= check_case(goose_bin, lambda s: tok_big.lcut(s, HMM=False), f'big:{name}', path, big_bin)
+
     print('ALL MATCH' if ok else 'MISMATCH')
     sys.exit(0 if ok else 1)
 

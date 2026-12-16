@@ -11,16 +11,19 @@
 # log_prob = log(freq) - log(total). Words sorted by unsigned UTF-8 bytes.
 # total sums every line; duplicate words keep the last freq (jieba gen_pfdict).
 
-import argparse, math, struct, sys
+import argparse, math, os, struct
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HANZI = os.path.dirname(HERE)
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--dict', default='jieba/jieba/dict.txt')
+    ap.add_argument('--dict', default=os.path.join(HANZI, 'jieba', 'jieba', 'dict.txt'))
     ap.add_argument('--big', action='store_true', help='use extra_dict/dict.txt.big')
-    ap.add_argument('-o', '--out', default='data/dict.bin')
+    ap.add_argument('-o', '--out', default=os.path.join(HANZI, 'data', 'dict.bin'))
     args = ap.parse_args()
     if args.big:
-        args.dict = 'jieba/extra_dict/dict.txt.big'
+        args.dict = os.path.join(HANZI, 'jieba', 'extra_dict', 'dict.txt.big')
 
     freq = {}
     total = 0
@@ -30,6 +33,7 @@ def main():
             if len(parts) < 2:
                 continue
             w, fr = parts[0], int(parts[1])
+            assert fr > 0, (w, fr)
             total += fr
             freq[w] = fr  # last wins, like jieba's FREQ dict
 
@@ -42,16 +46,17 @@ def main():
     for w in words:
         b = w.encode('utf-8')
         assert len(b) < 64, w
+        assert len(pool) < (1 << 26), len(pool)
         off_len.append((len(pool) << 6) | len(b))
         pool += b
         log_probs.append(math.log(freq[w]) - log_total)
 
-    off_len_off = 16
     log_prob_off = 16 + ((4 * n + 7) & ~7)
     bytes_off = log_prob_off + 8 * n
 
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, 'wb') as f:
-        f.write(struct.pack('<II d', 0x4344424A, n, log_total))
+        f.write(struct.pack('<IId', 0x4344424A, n, log_total))
         for v in off_len:
             f.write(struct.pack('<I', v))
         pad = log_prob_off - (16 + 4 * n)
