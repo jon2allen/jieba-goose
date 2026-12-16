@@ -1,0 +1,307 @@
+// CJK text helpers: Unicode width, display width, and jieba-style
+// dictionary + max-probability DP word segmentation (see hanzi_goose_plan_2.md).
+// Dictionary data: hanzi/data/dict.bin generated from jieba's dict.txt
+// (MIT License, Copyright (c) 2013 Sun Junyi -- attribution required).
+//
+// Usage from a program in this directory:
+//   import cjk;
+//   cjk::each_segment(text) { w => ... };
+//   var it = cjk::segments { text[..] };
+
+namespace cjk;
+
+import std;
+import math;
+import binary;
+
+const DICT_BIN: const u8[:] = embed_file("data/dict.bin");
+
+// ---------------------------------------------------------------- width ---
+
+fn is_han(cp: i64) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+    (cp >= 0x20000 && cp <= 0x323AF) || (cp >= 0xF900 && cp <= 0xFAFF)
+}
+
+fn is_zero_width(cp: i64) -> bool {
+    (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x064B && cp <= 0x0652) ||
+    cp == 0x0670 || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F)
+}
+
+fn is_wide_punct(cp: i64) -> bool {
+    (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF60) ||
+    (cp >= 0xFFE0 && cp <= 0xFFE6) || cp == 0x30FB
+}
+
+fn char_width(cp: i64) -> i64 {
+    if is_zero_width(cp) { 0 }
+    else if is_han(cp) || is_wide_punct(cp) { 2 }
+    else { 1 }
+}
+
+fn display_width(s: u8[:]) -> i64 {
+    var w: i64 = 0;
+    each_utf8(s) { cp => w += char_width(cp); };
+    return w;
+}
+
+fn codepoints(s: u8[:]) -> i64 {
+    var n: i64 = 0;
+    each_utf8(s) { cp => n += 1; };
+    return n;
+}
+
+// ------------------------------------------------------- dict.bin access ---
+
+struct word_index { num_words: i64, off_len_at: i64, log_prob_at: i64, pool_at: i64, log_total: f64 }
+
+fn dict_open(d: const u8[:]) -> word_index {
+    let magic, ok = binary::read_u32le(d, 0);
+    let n, ok2 = binary::read_u32le(d, 4);
+    let lt, ok3 = binary::read_f64le(d, 8);
+    let off_len_at = 16;
+    let log_prob_at = 16 + ((4 * n as i64 + 7) & -8);
+    let pool_at = log_prob_at + 8 * n as i64;
+    return word_index { n, off_len_at, log_prob_at, pool_at, lt };
+}
+
+fn dict_word(ix: word_index, d: const u8[:], i: i64) -> const u8[:] {
+    let v, ok = binary::read_u32le(d, ix.off_len_at + 4 * i);
+    let off = (v >> 6) as i64;
+    let len = (v & 63) as i64;
+    return d[ix.pool_at + off..ix.pool_at + off + len];
+}
+
+fn dict_log_prob(ix: word_index, d: const u8[:], i: i64) -> f64 {
+    let v, ok = binary::read_f64le(d, ix.log_prob_at + 8 * i);
+    return v;
+}
+
+// First index in [lo..hi) whose word >= frag (bytewise).
+fn dict_lower_bound(ix: word_index, d: const u8[:], frag: u8[:], lo: i64, hi: i64) -> i64 {
+    var lo2 = lo;
+    var hi2 = hi;
+    while lo2 < hi2 {
+        let mid = (lo2 + hi2) / 2;
+        if compare(dict_word(ix, d, mid), frag) < 0 { lo2 = mid + 1; } else { hi2 = mid; }
+    }
+    return lo2;
+}
+
+// ------------------------------------------------------------ segmentation ---
+
+fn utf8_width(b: u8) -> i64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+fn is_alnum_ascii(cp: i64) -> bool {
+    (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')
+}
+
+// jieba re_han_default: [\u4E00-\u9FD5 a-zA-Z0-9+#&\._%-]
+fn is_block_char(cp: i64) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FD5) || is_alnum_ascii(cp) ||
+    cp == '+' || cp == '#' || cp == '&' || cp == '.' || cp == '_' || cp == '%' || cp == '-'
+}
+
+fn is_space_skip(cp: i64) -> bool { cp == '\r' || cp == '\n' || cp == ' ' || cp == '\t' }
+
+struct route_entry { score: f64, end_byte: u32 }
+
+// Fused backward DP over one re_han block, in pure UTF-8 byte space.
+// route[b] = best (score, end) for the suffix starting at byte b.
+fn dp_block(blk: u8[:], d: const u8[:], ix: word_index, route: route_entry[:]) {
+    let B = blk.len;
+    route[B] = route_entry { 0.0, B as u32 };
+    var b = B - 1;
+    while b >= 0 {
+        if (blk[b] & 0xC0) == 0x80 { b -= 1; continue; }   // continuation byte
+        var lo = 0;
+        var hi = ix.num_words;
+        var matched = false;
+        var best_score = 0.0;
+        var best_end: i64 = b;
+        var end_b = b;
+        while end_b < B {
+            end_b += utf8_width(blk[end_b]);
+            let frag = blk[b..end_b];
+            lo = dict_lower_bound(ix, d, frag, lo, hi);
+            if lo == hi || !starts_with(dict_word(ix, d, lo), frag) { break; }
+            if compare(dict_word(ix, d, lo), frag) == 0 {
+                let cand = dict_log_prob(ix, d, lo) + route[end_b].score;
+                if !matched || cand >= best_score {
+                    best_score = cand;
+                    best_end = end_b;
+                    matched = true;
+                }
+                lo += 1;
+            }
+        }
+        if !matched {
+            let first_end = b + utf8_width(blk[b]);
+            best_score = -ix.log_total + route[first_end].score;
+            best_end = first_end;
+        }
+        route[b] = route_entry { best_score, best_end as u32 };
+        b -= 1;
+    }
+}
+
+// Emit tokens of one block per jieba __cut_DAG_NO_HMM: walk route forward,
+// buffering contiguous 1-byte ASCII alnum tokens into one token.
+fn emit_block<F>(blk: u8[:], d: const u8[:], ix: word_index) {
+    let B = blk.len;
+    var route: route_entry[>..] = [];
+    var k = 0;
+    while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
+    dp_block(blk, d, ix, route[..]);
+    var b = 0;
+    var run_start = -1;
+    while b < B {
+        let next_b = route[b].end_byte as i64;
+        if next_b - b == 1 && is_alnum_ascii(blk[b] as i64) {
+            if run_start < 0 { run_start = b; }
+        } else {
+            if run_start >= 0 { F(blk[run_start..b]); run_start = -1; }
+            F(blk[b..next_b]);
+        }
+        b = next_b;
+    }
+    if run_start >= 0 { F(blk[run_start..B]); }
+}
+
+// jieba cut(cut_all=False, HMM=False): block split, DP per block, single
+// code points for everything else.
+fn each_segment<F>(s: u8[:], d: const u8[:]) {
+    let ix = dict_open(d);
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if is_block_char(cp) {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char(cp2) { break; }
+                j += n2;
+            }
+            emit_block(s[start..j], d, ix) { w => F(w); };
+            i = j;
+        } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
+            F(s[i..i + 2]);
+            i += 2;
+        } else if is_space_skip(cp) {
+            F(s[i..i + n]);
+            i += n;
+        } else {
+            F(s[i..i + n]);
+            i += n;
+        }
+    }
+}
+
+fn each_segment<F>(s: u8[:]) {
+    each_segment(s, DICT_BIN) { w => F(w); };
+}
+
+// Coroutine form: tokens yielded one per resume. The growable DP route
+// lives in an inner scope; up to 128 token end offsets are batched into a
+// fixed frame buffer, since a coroutine cannot own a u8[>..] across yield.
+coro fn segments(s: u8[:]) yield u8[:] {
+    let ix = dict_open(DICT_BIN);
+    var ends: u32[..128] = [0; 128];
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if !is_block_char(cp) {
+            if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
+                yield s[i..i + 2];
+                i += 2;
+            } else {
+                yield s[i..i + n];
+                i += n;
+            }
+        } else {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char(cp2) { break; }
+                j += n2;
+            }
+            let blk = s[start..j];
+            var nb: i64 = 0;
+            {
+                let B = blk.len;
+                var route: route_entry[>..] = [];
+                var k = 0;
+                while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
+                dp_block(blk, DICT_BIN, ix, route[..]);
+                var b = 0;
+                var run_start: i64 = -1;
+                while b < B && nb < 128 {
+                    let next_b = route[b].end_byte as i64;
+                    if next_b - b == 1 && is_alnum_ascii(blk[b] as i64) {
+                        if run_start < 0 { run_start = b; }
+                    } else {
+                        if run_start >= 0 { ends[nb] = b as u32; nb += 1; run_start = -1; }
+                        ends[nb] = next_b as u32; nb += 1;
+                    }
+                    b = next_b;
+                }
+                if run_start >= 0 && nb < 128 { ends[nb] = B as u32; nb += 1; }
+            }
+            var prev: i64 = 0;
+            var k2 = 0;
+            while k2 < nb {
+                yield blk[prev..ends[k2] as i64];
+                prev = ends[k2] as i64;
+                k2 += 1;
+            }
+            if nb == 128 { i = start + ends[127] as i64; } else { i = j; }
+        }
+    }
+}
+
+// ------------------------------------------------------------- line wrap ---
+
+// Kinsoku: these may not start a line.
+fn is_no_line_start(cp: i64) -> bool {
+    cp == 0xFF0C || cp == 0x3002 || cp == 0x3001 || cp == 0xFF1B || cp == 0xFF1A ||
+    cp == 0xFF1F || cp == 0xFF01 || cp == 0xFF09 || cp == 0x300A || cp == 0x300D
+}
+
+// Greedy wrap at `cols` display columns, breaking only at code point
+// boundaries and never before a kinsoku char.
+fn each_line<F>(s: u8[:], cols: i64) {
+    var start = 0;
+    var w: i64 = 0;
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if cp == 10 {
+            F(s[start..i]);
+            i += n;
+            start = i;
+            w = 0;
+        } else {
+            let cw = char_width(cp);
+            if w + cw > cols && i > start {
+                // never break before a kinsoku char: extend line by one char
+                let cp2, n2 = decode_utf8(s[i..]);
+                if is_no_line_start(cp2) && w + cw + char_width(cp2) <= cols + char_width(cp2) {
+                    w += cw + char_width(cp2);
+                    i += n + n2;
+                } else {
+                    F(s[start..i]);
+                    start = i;
+                    w = 0;
+                }
+            } else {
+                w += cw;
+                i += n;
+            }
+        }
+    }
+    if start < s.len { F(s[start..]); }
+}
