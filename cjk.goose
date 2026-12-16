@@ -559,6 +559,10 @@ fn lcut_ud(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
 // fixed frame buffer, since a coroutine cannot own a u8[>..] across yield.
 coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
     let ix = dict_open(d);
+    // Overlay applies exactly when the base dict is the default dict; full
+    // slice equality, not a length/first-byte guess. Hoisted out of the
+    // block loop: comparing two 7.6 MB slices per block is expensive.
+    let use_ud = d == default_dict.base;
     var ends: u32[128] = [0; 128];
     var i = 0;
     while i < s.len {
@@ -586,9 +590,7 @@ coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
                 var route: route_entry[>..] = [];
                 var k = 0;
                 while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-                // Overlay applies exactly when the base dict is the default
-                // dict; full slice equality, not a length/first-byte guess.
-                if d == default_dict.base {
+                if use_ud {
                     dp_block_ud(blk, d, ix, default_dict, route[..]);
                 } else {
                     dp_block(blk, d, ix, route[..]);
