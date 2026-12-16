@@ -186,11 +186,14 @@ fn viterbi(h: hmm_index, d: const u8[:], cps: i64[:]) -> u8[>..] {
             var s2 = 0;
             while s2 < h.n { obs[s2] = 1; s2 += 1; }
         }
-        // intersect with expect; fall back to expect, then all
+        // obs_states = char_state row ∩ expect; if the intersection is
+        // empty, fall back to expect, then all states (jieba's viterbi)
         var any = false;
         var s3 = 0;
         while s3 < h.n {
-            if obs[s3] == 1 && expect[s3] == 1 { any = true; }
+            if obs[s3] == 1 {
+                if expect[s3] == 1 { any = true; } else { obs[s3] = 0; }
+            }
             s3 += 1;
         }
         if !any {
