@@ -270,9 +270,9 @@ fn ud_word(ud: const user_dict&, i: i64) -> const u8[:] {
     return buf[a..b];
 }
 
-fn ud_lower_bound(ud: const user_dict&, w: u8[:]) -> i64 {
-    var lo = 0;
-    var hi = ud.entries.len;
+fn ud_lower_bound_from(ud: const user_dict&, w: u8[:], lo0: i64, hi0: i64) -> i64 {
+    var lo = lo0;
+    var hi = hi0;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if compare(ud_word(ud, mid), w) < 0 { lo = mid + 1; } else { hi = mid; }
@@ -280,35 +280,59 @@ fn ud_lower_bound(ud: const user_dict&, w: u8[:]) -> i64 {
     return lo;
 }
 
+fn ud_lower_bound(ud: const user_dict&, w: u8[:]) -> i64 {
+    return ud_lower_bound_from(ud, w, 0, ud.entries.len);
+}
+
 fn ud_has(ud: const user_dict&, w: u8[:]) -> bool {
     let p = ud_lower_bound(ud, w);
     return p < ud.entries.len && compare(ud_word(ud, p), w) == 0;
 }
 
-// Merged freq lookup: user entry wins; else base dict; else 1 (jieba's `or 1`).
-fn ud_freq(ud: const user_dict&, ix: word_index, w: u8[:]) -> f64 {
+// Merged freq lookup matching jieba `self.FREQ.get(w, default_val)`:
+// user entry wins; else base dict word; else 0 if prefix in dict/user_dict; else default_val.
+fn ud_freq_or(ud: const user_dict&, ix: word_index, w: u8[:], default_val: f64) -> f64 {
     let p = ud_lower_bound(ud, w);
-    if p < ud.entries.len && compare(ud_word(ud, p), w) == 0 {
-        return ud.entries[p].freq as f64;
+    if p < ud.entries.len {
+        let uw = ud_word(ud, p);
+        if compare(uw, w) == 0 { return ud.entries[p].freq; }
     }
     let lo = dict_lower_bound(ix, ud.base, w, 0, ix.num_words);
-    if lo < ix.num_words && compare(dict_word(ix, ud.base, lo), w) == 0 {
-        return exp(dict_log_prob(ix, ud.base, lo) + ix.log_total);
+    if lo < ix.num_words {
+        let bw = dict_word(ix, ud.base, lo);
+        if compare(bw, w) == 0 {
+            return round(exp(dict_log_prob(ix, ud.base, lo) + ix.log_total));
+        }
+        if starts_with(bw, w) { return 0.0; }
     }
-    return 1.0;
+    if p < ud.entries.len && starts_with(ud_word(ud, p), w) { return 0.0; }
+    return default_val;
+}
+
+fn ud_freq(ud: const user_dict&, ix: word_index, w: u8[:]) -> f64 {
+    return ud_freq_or(ud, ix, w, 1.0);
+}
+
+// Custom POS tag from user_dict if non-empty, else empty slice.
+fn ud_tag(ud: const user_dict&, w: u8[:]) -> const u8[:] {
+    let p = ud_lower_bound(ud, w);
+    if p < ud.entries.len && compare(ud_word(ud, p), w) == 0 {
+        return ud.entries[p].tag[..];
+    }
+    return "";
 }
 
 fn cur_log_total(ud: const user_dict&, ix: word_index) -> f64 {
     return log((ix.base_total + ud.delta_total) as f64);
 }
 
-// jieba suggest_freq: segment word (base dict, HMM=False), multiply sub-word
-// probabilities, return max(int(p*total)+1, current freq of word).
+// jieba suggest_freq: segment word (current dict + user_dict, HMM=False),
+// multiply sub-word probabilities, return max(int(p*total)+1, current freq).
 fn suggest_freq(ud: const user_dict&, word: u8[:]) -> i64 {
     let ix = dict_open(ud.base);
     let total = (ix.base_total + ud.delta_total) as f64;
     var p = 1.0;
-    each_segment(word, ud.base) { s => p *= ud_freq(ud, ix, s) / total; };
+    each_segment_ud(word, ud) { s => p *= ud_freq(ud, ix, s) / total; };
     let f = (p * total) as i64 + 1;
     let cur = ud_freq(ud, ix, word) as i64;
     if f > cur { f } else { cur }
@@ -318,14 +342,19 @@ fn add_word(ud: user_dict&, word: u8[:], freq: i64 = -1, tag: const u8[:] = "") 
     var f = freq;
     if f < 0 { f = suggest_freq(ud, word); }
     ud.delta_total += f;   // jieba adds without subtracting any prior freq
-    var t: u8[..8] = [0; 8];
-    var k = 0;
-    while k < tag.len && k < 8 { t[k] = tag[k]; k += 1; }
-    let e = user_entry { ud.words_buf.len as u32, word.len as u16, t, f };
     let p = ud_lower_bound(ud, word);
-    if p < ud.entries.len && compare(ud_word(ud, p), word) == 0 {
-        ud.entries[p] = e;
+    let exists = p < ud.entries.len && compare(ud_word(ud, p), word) == 0;
+    var t: u8[..8] = [];
+    if tag.len > 0 {
+        var k = 0;
+        while k < tag.len && k < 8 { t.push(tag[k]); k += 1; }
+    } else if exists {
+        t = ud.entries[p].tag;
+    }
+    if exists {
+        ud.entries[p] = user_entry { ud.entries[p].off, ud.entries[p].len, t, f };
     } else {
+        let e = user_entry { ud.words_buf.len as u32, word.len as u16, t, f };
         ud.words_buf.append(word);
         insert_at(ud.entries, p, e);
     }
@@ -336,19 +365,29 @@ fn del_word(ud: user_dict&, word: u8[:]) {
 }
 
 fn load_userdict(ud: user_dict&, text: u8[:]) {
-    each_split(text, '\n') { line =>
-        let line = trim(line);
-        if line.len == 0 { return; }
-        let parts = split(line, ' ');
-        // parts: word [freq] [tag]
-        var fv: i64 = 0;
-        var fok = false;
-        if parts.len >= 2 { fv, fok = parse_int(parts[1]); }
-        if fok {
-            if parts.len >= 3 { add_word(ud, parts[0], fv, parts[2]); }
-            else { add_word(ud, parts[0], fv, ""); }
-        } else {
-            add_word(ud, parts[0]);
+    var data = text;
+    if data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        data = data[3..];
+    }
+    each_split(data, '\n') { raw_line =>
+        var line = trim(raw_line);
+        if line.len >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {
+            line = trim(line[3..]);
+        }
+        if line.len > 0 {
+            var parts: const u8[:][>..] = [];
+            each_word(line) { part => parts.push(part); };
+            if parts.len == 1 {
+                add_word(ud, parts[0]);
+            } else if parts.len == 2 {
+                let fv, fok = parse_int(parts[1]);
+                if fok { add_word(ud, parts[0], fv, ""); }
+                else { add_word(ud, parts[0], -1, parts[1]); }
+            } else if parts.len >= 3 {
+                let fv, fok = parse_int(parts[1]);
+                if fok { add_word(ud, parts[0], fv, parts[2]); }
+                else { add_word(ud, parts[0]); }
+            }
         }
     };
 }
@@ -357,8 +396,8 @@ fn load_userdict(ud: user_dict&, text: u8[:]) {
 // narrowing; user exact match overrides base; freq==0 suppresses base match).
 fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, route: route_entry[:]) {
     let B = blk.len;
-    let log_shift = ix.log_total - cur_log_total(ud, ix);
     let clt = cur_log_total(ud, ix);
+    let log_shift = ix.log_total - clt;
     route[B] = route_entry { 0.0, B as u32 };
     var b = B - 1;
     while b >= 0 {
@@ -366,7 +405,7 @@ fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&,
         var lo = 0;
         var hi = ix.num_words;
         var ulo = 0;
-        var uhi = ud.entries.len;
+        let uhi = ud.entries.len;
         var matched = false;
         var best_score = 0.0;
         var best_end: i64 = b;
@@ -375,8 +414,7 @@ fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&,
             end_b += utf8_width(blk[end_b]);
             let frag = blk[b..end_b];
             lo = dict_lower_bound(ix, d, frag, lo, hi);
-            ulo = ud_lower_bound(ud, frag);
-            uhi = ud.entries.len;
+            ulo = ud_lower_bound_from(ud, frag, ulo, uhi);
             var base_prefix = false;
             var base_exact = false;
             if lo < hi {
