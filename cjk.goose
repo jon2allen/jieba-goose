@@ -258,7 +258,7 @@ coro fn segments(s: u8[:], d: const u8[:] = DICT_BIN) yield u8[:] {
                         b = next_b;
                     }
                 }
-                if run_start >= 0 {
+                if run_start >= 0 && nb < 128 {
                     ends[nb] = b as u32;
                     nb += 1;
                 }
