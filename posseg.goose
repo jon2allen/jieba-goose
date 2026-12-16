@@ -375,18 +375,73 @@ fn tagid_of(h: hmm_index, d: const u8[:], name: u8[:]) -> i64 {
     return 0;
 }
 
-fn tag_of_word(ix: cjk::word_index, d: const u8[:], w: u8[:]) -> const u8[:] {
-    let lo = cjk::dict_lower_bound(ix, d, w, 0, ix.num_words);
-    if lo < ix.num_words && compare(cjk::dict_word(ix, d, lo), w) == 0 {
-        return cjk::dict_tag(ix, d, lo);
+fn tag_of_word_ud(ix: cjk::word_index, ud: const cjk::user_dict&, w: u8[:]) -> const u8[:] {
+    let ut = cjk::ud_tag(ud, w);
+    if ut.len > 0 { return ut; }
+    let lo = cjk::dict_lower_bound(ix, ud.base, w, 0, ix.num_words);
+    if lo < ix.num_words && compare(cjk::dict_word(ix, ud.base, lo), w) == 0 {
+        return cjk::dict_tag(ix, ud.base, lo);
     }
-    return cjk::dict_tag_name(ix, d, 0);  // tag id 0 = "x"
+    return cjk::dict_tag_name(ix, ud.base, 0);  // tag id 0 = "x"
 }
 
-// jieba posseg __cut_internal over the whole text.
-fn each_pos<F>(s: u8[:], hmm: bool) {
+fn emit_pos_block<F>(h: hmm_index, ix: cjk::word_index, ud: const cjk::user_dict&, blk: u8[:], hmm: bool) {
+    let B = blk.len;
+    var route: cjk::route_entry[>..] = [];
+    var k = 0;
+    while k <= B { route.push(cjk::route_entry { 0.0, 0 }); k += 1; }
+    cjk::dp_block_ud(blk, ud.base, ix, ud, route[..]);
+    if !hmm {
+        // __cut_DAG_NO_HMM: buffer 1-byte alnum as "eng", else user/dict tag
+        var b = 0;
+        var run_start = -1;
+        while b < B {
+            let next_b = route[b].end_byte as i64;
+            let w = blk[b..next_b];
+            if next_b - b == 1 && cjk::is_alnum_ascii(blk[b]) {
+                if run_start < 0 { run_start = b; }
+            } else {
+                if run_start >= 0 {
+                    F(pos_token { blk[run_start..b], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "eng")) });
+                    run_start = -1;
+                }
+                F(pos_token { w, tag_of_word_ud(ix, ud, w) });
+            }
+            b = next_b;
+        }
+        if run_start >= 0 {
+            F(pos_token { blk[run_start..B], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "eng")) });
+        }
+    } else {
+        // __cut_DAG: buffer consecutive single-cp tokens, flush via detail
+        var b = 0;
+        var buf_start = -1;
+        var buf_end = 0;
+        while b < B {
+            let next_b = route[b].end_byte as i64;
+            let wlen_cps = cjk::codepoints(blk[b..next_b]);
+            if wlen_cps == 1 {
+                if buf_start < 0 { buf_start = b; }
+                buf_end = next_b;
+            } else {
+                if buf_start >= 0 {
+                    flush_buf(h, ix, ud, blk, buf_start, buf_end) { t => F(t); };
+                    buf_start = -1;
+                }
+                F(pos_token { blk[b..next_b], tag_of_word_ud(ix, ud, blk[b..next_b]) });
+            }
+            b = next_b;
+        }
+        if buf_start >= 0 {
+            flush_buf(h, ix, ud, blk, buf_start, buf_end) { t => F(t); };
+        }
+    }
+}
+
+// jieba posseg __cut_internal over the whole text, consulting ud overlay.
+fn each_pos<F>(s: u8[:], ud: const cjk::user_dict&, hmm: bool) {
     let h = hmm_open(HMM_BIN);
-    let ix = cjk::dict_open(cjk::DICT_BIN);
+    let ix = cjk::dict_open(ud.base);
     var i = 0;
     while i < s.len {
         let cp, n = decode_utf8(s[i..]);
@@ -398,57 +453,7 @@ fn each_pos<F>(s: u8[:], hmm: bool) {
                 if !is_block_char_pos(cp2) { break; }
                 j += n2;
             }
-            let blk = s[start..j];
-            let B = blk.len;
-            var route: cjk::route_entry[>..] = [];
-            var k = 0;
-            while k <= B { route.push(cjk::route_entry { 0.0, 0 }); k += 1; }
-            cjk::dp_block(blk, cjk::DICT_BIN, ix, route[..]);
-            if !hmm {
-                // __cut_DAG_NO_HMM: buffer 1-byte alnum as "eng", else dict tag
-                var b = 0;
-                var run_start = -1;
-                while b < B {
-                    let next_b = route[b].end_byte as i64;
-                    let w = blk[b..next_b];
-                    if next_b - b == 1 && cjk::is_alnum_ascii(blk[b]) {
-                        if run_start < 0 { run_start = b; }
-                    } else {
-                        if run_start >= 0 {
-                            F(pos_token { blk[run_start..b], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "eng")) });
-                            run_start = -1;
-                        }
-                        F(pos_token { w, tag_of_word(ix, cjk::DICT_BIN, w) });
-                    }
-                    b = next_b;
-                }
-                if run_start >= 0 {
-                    F(pos_token { blk[run_start..B], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "eng")) });
-                }
-            } else {
-                // __cut_DAG: buffer consecutive single-cp tokens, flush via detail
-                var b = 0;
-                var buf_start = -1;
-                var buf_end = 0;
-                while b < B {
-                    let next_b = route[b].end_byte as i64;
-                    let wlen_cps = cps_of(blk[b..next_b]);
-                    if wlen_cps == 1 {
-                        if buf_start < 0 { buf_start = b; }
-                        buf_end = next_b;
-                    } else {
-                        if buf_start >= 0 {
-                            flush_buf(h, ix, blk, buf_start, buf_end) { t => F(t); };
-                            buf_start = -1;
-                        }
-                        F(pos_token { blk[b..next_b], tag_of_word(ix, cjk::DICT_BIN, blk[b..next_b]) });
-                    }
-                    b = next_b;
-                }
-                if buf_start >= 0 {
-                    flush_buf(h, ix, blk, buf_start, buf_end) { t => F(t); };
-                }
-            }
+            emit_pos_block(h, ix, ud, s[start..j], hmm) { t => F(t); };
             i = j;
         } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
             F(pos_token { s[i..i + 2], hmm_tag(h, HMM_BIN, 0) });
@@ -460,40 +465,113 @@ fn each_pos<F>(s: u8[:], hmm: bool) {
     }
 }
 
-fn cps_of(w: u8[:]) -> i64 { return cjk::codepoints(w); }
-
 // flush a buffered run of single-cp tokens (jieba __cut_DAG buffer flush)
-fn flush_buf<F>(h: hmm_index, ix: cjk::word_index, blk: u8[:], a: i64, b: i64) {
+fn flush_buf<F>(h: hmm_index, ix: cjk::word_index, ud: const cjk::user_dict&, blk: u8[:], a: i64, b: i64) {
     let buf = blk[a..b];
     if cjk::codepoints(buf) == 1 {
-        F(pos_token { buf, tag_of_word(ix, cjk::DICT_BIN, buf) });
-    } else {
-        let lo = cjk::dict_lower_bound(ix, cjk::DICT_BIN, buf, 0, ix.num_words);
-        let in_dict = lo < ix.num_words && compare(cjk::dict_word(ix, cjk::DICT_BIN, lo), buf) == 0;
-        if in_dict {
-            // each code point with its own tag
-            var p = 0;
-            while p < buf.len {
-                let c, nn = decode_utf8(buf[p..]);
-                F(pos_token { buf[p..p + nn], tag_of_word(ix, cjk::DICT_BIN, buf[p..p + nn]) });
-                p += nn;
-            }
-        } else {
-            emit_detail(h, HMM_BIN, buf) { t => F(t); };
+        F(pos_token { buf, tag_of_word_ud(ix, ud, buf) });
+    } else if cjk::ud_has_pos_freq(ud, ix, buf) {
+        var p = 0;
+        while p < buf.len {
+            let c, nn = decode_utf8(buf[p..]);
+            F(pos_token { buf[p..p + nn], tag_of_word_ud(ix, ud, buf[p..p + nn]) });
+            p += nn;
         }
+    } else {
+        emit_detail(h, HMM_BIN, buf) { t => F(t); };
     }
 }
 
-fn each_pos<F>(s: u8[:]) {
-    each_pos(s, true) { t => F(t); };
+fn each_pos<F>(s: u8[:], ud: const cjk::user_dict&) {
+    each_pos(s, ud, true) { t => F(t); };
 }
 
-fn pos_lcut(s: u8[:], hmm: bool) -> pos_token[>..] {
+fn each_pos<F>(s: u8[:], hmm: bool) {
+    each_pos(s, cjk::default_dict, hmm) { t => F(t); };
+}
+
+fn each_pos<F>(s: u8[:]) {
+    each_pos(s, cjk::default_dict, true) { t => F(t); };
+}
+
+fn pos_lcut(s: u8[:], ud: const cjk::user_dict&, hmm: bool) -> pos_token[>..] {
     var out: pos_token[>..] = [];
-    each_pos(s, hmm) { t => out.push(t); };
+    each_pos(s, ud, hmm) { t => out.push(t); };
     return out;
 }
 
+fn pos_lcut(s: u8[:], ud: const cjk::user_dict&) -> pos_token[>..] {
+    return pos_lcut(s, ud, true);
+}
+
+fn pos_lcut(s: u8[:], hmm: bool) -> pos_token[>..] {
+    return pos_lcut(s, cjk::default_dict, hmm);
+}
+
 fn pos_lcut(s: u8[:]) -> pos_token[>..] {
-    return pos_lcut(s, true);
+    return pos_lcut(s, cjk::default_dict, true);
+}
+
+struct pos_batch_entry { start_off: u32, end_off: u32, flag: const u8[:] }
+
+// Coroutine form of posseg: yields one pos_token per resume without holding
+// any growable DP or Viterbi scratch arrays across yield.
+coro fn pos_segments(s: const u8[:], hmm: bool = true) yield pos_token {
+    let h = hmm_open(HMM_BIN);
+    let ix = cjk::dict_open(cjk::default_dict.base);
+    var batch: pos_batch_entry[128] = [pos_batch_entry { 0, 0, "" }; 128];
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if !is_block_char_pos(cp) {
+            if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
+                yield pos_token { s[i..i + 2], hmm_tag(h, HMM_BIN, 0) };
+                i += 2;
+            } else {
+                yield pos_token { s[i..i + n], hmm_tag(h, HMM_BIN, 0) };
+                i += n;
+            }
+        } else {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char_pos(cp2) { break; }
+                j += n2;
+            }
+            let blk = s[start..j];
+            var skip = 0;
+            var more_in_blk = true;
+            while more_in_blk {
+                var nb = 0;
+                more_in_blk = false;
+                {
+                    var cur_off: i64 = 0;
+                    var seen = 0;
+                    emit_pos_block(h, ix, cjk::default_dict, blk, hmm) { t =>
+                        let wlen = t.word.len;
+                        if seen >= skip {
+                            if nb < 128 {
+                                batch[nb] = pos_batch_entry { cur_off as u32, (cur_off + wlen) as u32, t.flag };
+                                nb += 1;
+                            } else {
+                                more_in_blk = true;
+                            }
+                        }
+                        cur_off += wlen;
+                        seen += 1;
+                    };
+                }
+                var k = 0;
+                while k < nb {
+                    let a: i64 = batch[k].start_off;
+                    let b: i64 = batch[k].end_off;
+                    yield pos_token { blk[a..b], batch[k].flag };
+                    k += 1;
+                }
+                skip += nb;
+            }
+            i = j;
+        }
+    }
 }

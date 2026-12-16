@@ -247,11 +247,19 @@ fn lcut(s: u8[:]) -> const u8[:][>..] {
     return lcut_ud(s, default_dict);
 }
 
+fn lcut(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
+    return lcut_ud(s, ud);
+}
+
+fn each_segment<F>(s: u8[:], ud: const user_dict&) {
+    each_segment_ud(s, ud) { w => F(w); };
+}
+
 // ------------------------------------------------------- user dictionary ---
-// Overlay on the static DICT_BIN: sorted entries + word-byte buffer on data
+// Overlay on the static DICT_BIN: sorted entries + word/tag byte arena on data
 // stacks. freq == 0 means "deleted": shadows a base-dict word (del_word).
 
-struct user_entry { off: u32, len: u16, tag: u8[..8], freq: i64 }
+struct user_entry { off: u32, len: u16, tag_off: u32, tag_len: u8, freq: i64 }
 
 root struct user_dict {
     base: const u8[:] = DICT_BIN,
@@ -313,11 +321,20 @@ fn ud_freq(ud: const user_dict&, ix: word_index, w: u8[:]) -> f64 {
     return ud_freq_or(ud, ix, w, 1.0);
 }
 
+fn ud_has_pos_freq(ud: const user_dict&, ix: word_index, w: u8[:]) -> bool {
+    return ud_freq_or(ud, ix, w, 0.0) > 0.0;
+}
+
 // Custom POS tag from user_dict if non-empty, else empty slice.
+// Backed by grow-only ud.words_buf so tag slices stay valid across inserts.
 fn ud_tag(ud: const user_dict&, w: u8[:]) -> const u8[:] {
     let p = ud_lower_bound(ud, w);
     if p < ud.entries.len && compare(ud_word(ud, p), w) == 0 {
-        return ud.entries[p].tag[..];
+        let e = ud.entries[p];
+        if e.tag_len > 0 {
+            let a = e.tag_off as i64;
+            return ud.words_buf[a..a + e.tag_len];
+        }
     }
     return "";
 }
@@ -338,30 +355,46 @@ fn suggest_freq(ud: const user_dict&, word: u8[:]) -> i64 {
     if f > cur { f } else { cur }
 }
 
+fn suggest_freq(word: u8[:]) -> i64 {
+    return suggest_freq(default_dict, word);
+}
+
 fn add_word(ud: user_dict&, word: u8[:], freq: i64 = -1, tag: const u8[:] = "") {
     var f = freq;
     if f < 0 { f = suggest_freq(ud, word); }
     ud.delta_total += f;   // jieba adds without subtracting any prior freq
     let p = ud_lower_bound(ud, word);
     let exists = p < ud.entries.len && compare(ud_word(ud, p), word) == 0;
-    var t: u8[..8] = [];
+    var toff: u32 = 0;
+    var tlen: u8 = 0;
     if tag.len > 0 {
-        var k = 0;
-        while k < tag.len && k < 8 { t.push(tag[k]); k += 1; }
+        toff = ud.words_buf.len as u32;
+        tlen = tag.len as u8;
+        ud.words_buf.append(tag);
     } else if exists {
-        t = ud.entries[p].tag;
+        toff = ud.entries[p].tag_off;
+        tlen = ud.entries[p].tag_len;
     }
     if exists {
-        ud.entries[p] = user_entry { ud.entries[p].off, ud.entries[p].len, t, f };
+        ud.entries[p] = user_entry { ud.entries[p].off, ud.entries[p].len, toff, tlen, f };
     } else {
-        let e = user_entry { ud.words_buf.len as u32, word.len as u16, t, f };
+        let woff = ud.words_buf.len as u32;
         ud.words_buf.append(word);
+        let e = user_entry { woff, word.len as u16, toff, tlen, f };
         insert_at(ud.entries, p, e);
     }
 }
 
+fn add_word(word: u8[:], freq: i64 = -1, tag: const u8[:] = "") {
+    add_word(default_dict, word, freq, tag);
+}
+
 fn del_word(ud: user_dict&, word: u8[:]) {
     add_word(ud, word, 0, "");
+}
+
+fn del_word(word: u8[:]) {
+    del_word(default_dict, word);
 }
 
 fn load_userdict(ud: user_dict&, text: u8[:]) {
@@ -390,6 +423,10 @@ fn load_userdict(ud: user_dict&, text: u8[:]) {
             }
         }
     };
+}
+
+fn load_userdict(text: u8[:]) {
+    load_userdict(default_dict, text);
 }
 
 // DP over one block consulting base dict + user overlay (dual prefix
@@ -520,7 +557,7 @@ fn lcut_ud(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
 // Coroutine form: tokens yielded one per resume. The growable DP route
 // lives in an inner scope; up to 128 token end offsets are batched into a
 // fixed frame buffer, since a coroutine cannot own a u8[>..] across yield.
-coro fn segments(s: u8[:], d: const u8[:] = DICT_BIN) yield u8[:] {
+coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
     let ix = dict_open(d);
     var ends: u32[128] = [0; 128];
     var i = 0;
@@ -549,7 +586,11 @@ coro fn segments(s: u8[:], d: const u8[:] = DICT_BIN) yield u8[:] {
                 var route: route_entry[>..] = [];
                 var k = 0;
                 while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-                dp_block(blk, d, ix, route[..]);
+                if d.len == default_dict.base.len && d.len > 0 && d[0] .== default_dict.base[0] {
+                    dp_block_ud(blk, d, ix, default_dict, route[..]);
+                } else {
+                    dp_block(blk, d, ix, route[..]);
+                }
                 var b = 0;
                 var run_start = -1;
                 while b < B && nb < 128 {
