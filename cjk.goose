@@ -279,7 +279,7 @@ fn lcut(s: u8[:], ud: const user_dict&, hmm: bool) -> const u8[:][>..] {
 // every in-dict 2-gram, then every in-dict 3-gram (FREQ.get(gram) truthy;
 // user overlay included), then the word itself.
 
-fn emit_search_grams<F>(w: u8[:], ix: word_index, ud: const user_dict&) {
+fn emit_search_grams<F>(w: u8[:], pos: i64, ix: word_index, ud: const user_dict&) {
     let n = codepoints(w);
     if n > 2 {
         var boff: i64[>..] = [];
@@ -293,24 +293,24 @@ fn emit_search_grams<F>(w: u8[:], ix: word_index, ud: const user_dict&) {
         var i = 0;
         while i + 2 <= n {
             let g = w[boff[i]..boff[i + 2]];
-            if ud_has_pos_freq(ud, ix, g) { F(g); }
+            if ud_has_pos_freq(ud, ix, g) { F(g, pos + i, pos + i + 2); }
             i += 1;
         }
         if n > 3 {
             var j = 0;
             while j + 3 <= n {
                 let g = w[boff[j]..boff[j + 3]];
-                if ud_has_pos_freq(ud, ix, g) { F(g); }
+                if ud_has_pos_freq(ud, ix, g) { F(g, pos + j, pos + j + 3); }
                 j += 1;
             }
         }
     }
-    F(w);
+    F(w, pos, pos + n);
 }
 
 fn each_for_search<F>(s: u8[:], ud: const user_dict&, hmm: bool = false) {
     let ix = dict_open(ud.base);
-    each_segment_ud(s, ud, hmm) { w => emit_search_grams(w, ix, ud) { g => F(g); }; };
+    each_segment_ud(s, ud, hmm) { w => emit_search_grams(w, 0, ix, ud) { g, st, en => F(g); }; };
 }
 
 fn each_for_search<F>(s: u8[:], hmm: bool) {
@@ -333,6 +333,52 @@ fn lcut_for_search(s: u8[:], hmm: bool) -> const u8[:][>..] {
 
 fn lcut_for_search(s: u8[:]) -> const u8[:][>..] {
     return lcut_for_search(s, default_dict, false);
+}
+
+// ------------------------------------------------------------ tokenize ---
+// jieba.tokenize(s, mode='default'|'search', HMM=...) -> (word, start, end)
+// where start and end are 0-based Unicode code-point offsets.
+
+struct token {
+    word: const u8[:],
+    start: i64,
+    end: i64,
+}
+
+fn each_tokenize<F>(s: u8[:], ud: const user_dict&, search: bool = false, hmm: bool = false) {
+    let ix = dict_open(ud.base);
+    var pos: i64 = 0;
+    each_segment_ud(s, ud, hmm) { w =>
+        let n = codepoints(w);
+        if search {
+            emit_search_grams(w, pos, ix, ud) { g, st, en => F(g, st, en); };
+        } else {
+            F(w, pos, pos + n);
+        }
+        pos += n;
+    };
+}
+
+fn each_tokenize<F>(s: u8[:], search: bool, hmm: bool = false) {
+    each_tokenize(s, default_dict, search, hmm) { w, st, en => F(w, st, en); };
+}
+
+fn each_tokenize<F>(s: u8[:]) {
+    each_tokenize(s, default_dict, false, false) { w, st, en => F(w, st, en); };
+}
+
+fn tokenize(s: u8[:], ud: const user_dict&, search: bool = false, hmm: bool = false) -> token[>..] {
+    var out: token[>..] = [];
+    each_tokenize(s, ud, search, hmm) { w, st, en => out.push(token { w, st, en }); };
+    return out;
+}
+
+fn tokenize(s: u8[:], search: bool, hmm: bool = false) -> token[>..] {
+    return tokenize(s, default_dict, search, hmm);
+}
+
+fn tokenize(s: u8[:]) -> token[>..] {
+    return tokenize(s, default_dict, false, false);
 }
 
 // ------------------------------------------------------- user dictionary ---
