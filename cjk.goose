@@ -159,7 +159,7 @@ fn emit_block<F>(blk: u8[:], d: const u8[:], ix: word_index) {
     var run_start = -1;
     while b < B {
         let next_b = route[b].end_byte as i64;
-        if next_b - b == 1 && is_alnum_ascii(blk[b] as i64) {
+        if next_b - b == 1 && is_alnum_ascii(blk[b]) {
             if run_start < 0 { run_start = b; }
         } else {
             if run_start >= 0 { F(blk[run_start..b]); run_start = -1; }
@@ -207,9 +207,9 @@ fn each_segment<F>(s: u8[:]) {
 // Coroutine form: tokens yielded one per resume. The growable DP route
 // lives in an inner scope; up to 128 token end offsets are batched into a
 // fixed frame buffer, since a coroutine cannot own a u8[>..] across yield.
-coro fn segments(s: u8[:]) yield u8[:] {
-    let ix = dict_open(DICT_BIN);
-    var ends: u32[..128] = [0; 128];
+coro fn segments(s: u8[:], d: const u8[:] = DICT_BIN) yield u8[:] {
+    let ix = dict_open(d);
+    var ends: u32[128] = [0; 128];
     var i = 0;
     while i < s.len {
         let cp, n = decode_utf8(s[i..]);
@@ -230,35 +230,46 @@ coro fn segments(s: u8[:]) yield u8[:] {
                 j += n2;
             }
             let blk = s[start..j];
-            var nb: i64 = 0;
+            var nb = 0;
             {
                 let B = blk.len;
                 var route: route_entry[>..] = [];
                 var k = 0;
                 while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-                dp_block(blk, DICT_BIN, ix, route[..]);
+                dp_block(blk, d, ix, route[..]);
                 var b = 0;
-                var run_start: i64 = -1;
+                var run_start = -1;
                 while b < B && nb < 128 {
                     let next_b = route[b].end_byte as i64;
-                    if next_b - b == 1 && is_alnum_ascii(blk[b] as i64) {
+                    if next_b - b == 1 && is_alnum_ascii(blk[b]) {
                         if run_start < 0 { run_start = b; }
+                        b = next_b;
                     } else {
-                        if run_start >= 0 { ends[nb] = b as u32; nb += 1; run_start = -1; }
-                        ends[nb] = next_b as u32; nb += 1;
+                        if run_start >= 0 {
+                            ends[nb] = b as u32;
+                            nb += 1;
+                            run_start = -1;
+                            if nb == 128 { break; }
+                        }
+                        ends[nb] = next_b as u32;
+                        nb += 1;
+                        b = next_b;
                     }
-                    b = next_b;
                 }
-                if run_start >= 0 && nb < 128 { ends[nb] = B as u32; nb += 1; }
+                if run_start >= 0 {
+                    ends[nb] = b as u32;
+                    nb += 1;
+                }
             }
-            var prev: i64 = 0;
+            var prev = 0;
             var k2 = 0;
             while k2 < nb {
-                yield blk[prev..ends[k2] as i64];
-                prev = ends[k2] as i64;
+                let end_b: i64 = ends[k2];
+                yield blk[prev..end_b];
+                prev = end_b;
                 k2 += 1;
             }
-            if nb == 128 { i = start + ends[127] as i64; } else { i = j; }
+            i = start + prev;
         }
     }
 }
