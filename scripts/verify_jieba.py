@@ -130,6 +130,21 @@ def main():
             for name, path in base_files:
                 ok &= check_case(goose_bin, lambda s: tok_big.lcut(s, HMM=False), f'big:{name}', path, big_bin)
 
+    # user_dict cases: add_word / del_word / suggest_freq parity
+    ud_text = '王小明在南京市长江大桥遇见了长江'
+    ud_goose = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose')],
+                                capture_output=True, text=True, check=True).stdout
+    ud_goose_toks = [l[:-1] for l in ud_goose.splitlines() if l.endswith('|')][:8]
+    jieba.add_word('王小明', 1000, 'nr')
+    jieba.del_word('长江')
+    jieba.add_word('云计算平台')
+    ud_want = list(jieba.lcut(ud_text, HMM=False))
+    match = ud_want == ud_goose_toks
+    ok &= match
+    print(f'user_dict: {"MATCH" if match else "DIFF"} ({len(ud_want)} vs {len(ud_goose_toks)} tokens)')
+    if not match:
+        print('  jieba:', ud_want)
+        print('  goose:', ud_goose_toks)
     print('ALL MATCH' if ok else 'MISMATCH')
     sys.exit(0 if ok else 1)
 

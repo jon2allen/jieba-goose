@@ -53,17 +53,53 @@ fn codepoints(s: u8[:]) -> i64 {
 
 // ------------------------------------------------------- dict.bin access ---
 
-struct word_index { num_words: i64, off_len_at: i64, log_prob_at: i64, pool_at: i64, log_total: f64 }
+struct word_index {
+    num_words: i64, num_tags: i64, base_total: i64,
+    tags_at: i64, off_len_at: i64, log_prob_at: i64, tag_id_at: i64, pool_at: i64,
+    log_total: f64,
+}
 
+// dict.bin v2 header (32 bytes): magic u32, version u16, num_tags u16,
+// num_words u32, pad u32, base_total u64, log_total f64.
 fn dict_open(d: const u8[:]) -> word_index {
     let magic, ok = binary::read_u32le(d, 0);
-    let n, ok2 = binary::read_u32le(d, 4);
-    let lt, ok3 = binary::read_f64le(d, 8);
-    let off_len_at = 16;
-    let log_prob_at = 16 + ((4 * (n as i64) + 7) & -8);
-    let pool_at = log_prob_at + 8 * (n as i64);
-    assert(ok && ok2 && ok3 && magic == 0x4344424A && pool_at <= d.len);
-    return word_index { n, off_len_at, log_prob_at, pool_at, lt };
+    let ver, okv = binary::read_u16le(d, 4);
+    let nt, oknt = binary::read_u16le(d, 6);
+    let n, okn = binary::read_u32le(d, 8);
+    let btot, okb = binary::read_u64le(d, 16);
+    let lt, okl = binary::read_f64le(d, 24);
+    assert(ok && okv && oknt && okn && okb && okl);
+    assert(magic == 0x4344424A && ver == 2);
+    let ni = n as i64;
+    let nti = nt as i64;
+    // tag table: num_tags entries of (len u8, bytes)
+    var tags_at = 32;
+    var p = 32;
+    var k = 0;
+    while k < nti { let l = d[p] as i64; p += 1 + l; k += 1; }
+    let off_len_at = (p + 3) & -4;
+    let log_prob_at = (off_len_at + 4 * ni + 7) & -8;
+    let tag_id_at = log_prob_at + 8 * ni;
+    let pool_at = tag_id_at + ni;
+    assert(pool_at <= d.len);
+    return word_index { ni, nti, btot as i64, tags_at, off_len_at, log_prob_at, tag_id_at, pool_at, lt };
+}
+
+// Tag name for tag id (tag 0 = "x").
+fn dict_tag_name(ix: word_index, d: const u8[:], id: i64) -> const u8[:] {
+    var p = ix.tags_at;
+    var k = 0;
+    while k < id {
+        p += 1 + d[p] as i64;
+        k += 1;
+    }
+    let l = d[p] as i64;
+    return d[p + 1..p + 1 + l];
+}
+
+// POS tag of dictionary word i.
+fn dict_tag(ix: word_index, d: const u8[:], i: i64) -> const u8[:] {
+    return dict_tag_name(ix, d, d[ix.tag_id_at + i] as i64);
 }
 
 fn dict_word(ix: word_index, d: const u8[:], i: i64) -> const u8[:] {
@@ -203,7 +239,244 @@ fn each_segment<F>(s: u8[:], d: const u8[:]) {
 }
 
 fn each_segment<F>(s: u8[:]) {
-    each_segment(s, DICT_BIN) { w => F(w); };
+    each_segment_ud(s, default_dict) { w => F(w); };
+}
+
+// lcut: all tokens as a slice array of views into s.
+fn lcut(s: u8[:]) -> const u8[:][>..] {
+    return lcut_ud(s, default_dict);
+}
+
+// ------------------------------------------------------- user dictionary ---
+// Overlay on the static DICT_BIN: sorted entries + word-byte buffer on data
+// stacks. freq == 0 means "deleted": shadows a base-dict word (del_word).
+
+struct user_entry { off: u32, len: u16, tag: u8[..8], freq: i64 }
+
+root struct user_dict {
+    base: const u8[:] = DICT_BIN,
+    delta_total: i64 = 0,
+    words_buf: u8[>..] = [],
+    entries: user_entry[>..<] = [],
+}
+
+var default_dict: user_dict;
+
+fn ud_word(ud: const user_dict&, i: i64) -> const u8[:] {
+    let e = ud.entries[i];
+    let buf = ud.words_buf[..];
+    let a = e.off as i64;
+    let b = a + e.len as i64;
+    return buf[a..b];
+}
+
+fn ud_lower_bound(ud: const user_dict&, w: u8[:]) -> i64 {
+    var lo = 0;
+    var hi = ud.entries.len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if compare(ud_word(ud, mid), w) < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn ud_has(ud: const user_dict&, w: u8[:]) -> bool {
+    let p = ud_lower_bound(ud, w);
+    return p < ud.entries.len && compare(ud_word(ud, p), w) == 0;
+}
+
+// Merged freq lookup: user entry wins; else base dict; else 1 (jieba's `or 1`).
+fn ud_freq(ud: const user_dict&, ix: word_index, w: u8[:]) -> f64 {
+    let p = ud_lower_bound(ud, w);
+    if p < ud.entries.len && compare(ud_word(ud, p), w) == 0 {
+        return ud.entries[p].freq as f64;
+    }
+    let lo = dict_lower_bound(ix, ud.base, w, 0, ix.num_words);
+    if lo < ix.num_words && compare(dict_word(ix, ud.base, lo), w) == 0 {
+        return exp(dict_log_prob(ix, ud.base, lo) + ix.log_total);
+    }
+    return 1.0;
+}
+
+fn cur_log_total(ud: const user_dict&, ix: word_index) -> f64 {
+    return log((ix.base_total + ud.delta_total) as f64);
+}
+
+// jieba suggest_freq: segment word (base dict, HMM=False), multiply sub-word
+// probabilities, return max(int(p*total)+1, current freq of word).
+fn suggest_freq(ud: const user_dict&, word: u8[:]) -> i64 {
+    let ix = dict_open(ud.base);
+    let total = (ix.base_total + ud.delta_total) as f64;
+    var p = 1.0;
+    each_segment(word, ud.base) { s => p *= ud_freq(ud, ix, s) / total; };
+    let f = (p * total) as i64 + 1;
+    let cur = ud_freq(ud, ix, word) as i64;
+    if f > cur { f } else { cur }
+}
+
+fn add_word(ud: user_dict&, word: u8[:], freq: i64 = -1, tag: const u8[:] = "") {
+    var f = freq;
+    if f < 0 { f = suggest_freq(ud, word); }
+    ud.delta_total += f;   // jieba adds without subtracting any prior freq
+    var t: u8[..8] = [0; 8];
+    var k = 0;
+    while k < tag.len && k < 8 { t[k] = tag[k]; k += 1; }
+    let e = user_entry { ud.words_buf.len as u32, word.len as u16, t, f };
+    let p = ud_lower_bound(ud, word);
+    if p < ud.entries.len && compare(ud_word(ud, p), word) == 0 {
+        ud.entries[p] = e;
+    } else {
+        ud.words_buf.append(word);
+        insert_at(ud.entries, p, e);
+    }
+}
+
+fn del_word(ud: user_dict&, word: u8[:]) {
+    add_word(ud, word, 0, "");
+}
+
+fn load_userdict(ud: user_dict&, text: u8[:]) {
+    each_split(text, '\n') { line =>
+        let line = trim(line);
+        if line.len == 0 { return; }
+        let parts = split(line, ' ');
+        // parts: word [freq] [tag]
+        var fv: i64 = 0;
+        var fok = false;
+        if parts.len >= 2 { fv, fok = parse_int(parts[1]); }
+        if fok {
+            if parts.len >= 3 { add_word(ud, parts[0], fv, parts[2]); }
+            else { add_word(ud, parts[0], fv, ""); }
+        } else {
+            add_word(ud, parts[0]);
+        }
+    };
+}
+
+// DP over one block consulting base dict + user overlay (dual prefix
+// narrowing; user exact match overrides base; freq==0 suppresses base match).
+fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, route: route_entry[:]) {
+    let B = blk.len;
+    let log_shift = ix.log_total - cur_log_total(ud, ix);
+    let clt = cur_log_total(ud, ix);
+    route[B] = route_entry { 0.0, B as u32 };
+    var b = B - 1;
+    while b >= 0 {
+        if (blk[b] & 0xC0) == 0x80 { b -= 1; continue; }
+        var lo = 0;
+        var hi = ix.num_words;
+        var ulo = 0;
+        var uhi = ud.entries.len;
+        var matched = false;
+        var best_score = 0.0;
+        var best_end: i64 = b;
+        var end_b = b;
+        while end_b < B {
+            end_b += utf8_width(blk[end_b]);
+            let frag = blk[b..end_b];
+            lo = dict_lower_bound(ix, d, frag, lo, hi);
+            ulo = ud_lower_bound(ud, frag);
+            uhi = ud.entries.len;
+            var base_prefix = false;
+            var base_exact = false;
+            if lo < hi {
+                let w = dict_word(ix, d, lo);
+                base_prefix = starts_with(w, frag);
+                base_exact = compare(w, frag) == 0;
+            }
+            var user_prefix = false;
+            var user_exact = false;
+            var user_freq = 0;
+            if ulo < uhi {
+                let w = ud_word(ud, ulo);
+                user_prefix = starts_with(w, frag);
+                if compare(w, frag) == 0 { user_exact = true; user_freq = ud.entries[ulo].freq; }
+            }
+            if !base_prefix && !user_prefix { break; }
+            if user_exact {
+                if user_freq > 0 {
+                    let cand = log(user_freq as f64) - clt + route[end_b].score;
+                    if !matched || cand >= best_score {
+                        best_score = cand;
+                        best_end = end_b;
+                        matched = true;
+                    }
+                }
+                // freq == 0: deleted word shadows any base match; prefix walk continues
+                ulo += 1;
+            } else if base_exact {
+                let cand = dict_log_prob(ix, d, lo) + log_shift + route[end_b].score;
+                if !matched || cand >= best_score {
+                    best_score = cand;
+                    best_end = end_b;
+                    matched = true;
+                }
+                lo += 1;
+            }
+        }
+        if !matched {
+            let first_end = b + utf8_width(blk[b]);
+            best_score = -clt + route[first_end].score;
+            best_end = first_end;
+        }
+        route[b] = route_entry { best_score, best_end as u32 };
+        b -= 1;
+    }
+}
+
+fn emit_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&) {
+    let B = blk.len;
+    var route: route_entry[>..] = [];
+    var k = 0;
+    while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
+    dp_block_ud(blk, d, ix, ud, route[..]);
+    var b = 0;
+    var run_start = -1;
+    while b < B {
+        let next_b = route[b].end_byte as i64;
+        if next_b - b == 1 && is_alnum_ascii(blk[b]) {
+            if run_start < 0 { run_start = b; }
+        } else {
+            if run_start >= 0 { F(blk[run_start..b]); run_start = -1; }
+            F(blk[b..next_b]);
+        }
+        b = next_b;
+    }
+    if run_start >= 0 { F(blk[run_start..B]); }
+}
+
+fn each_segment_ud<F>(s: u8[:], ud: const user_dict&) {
+    let ix = dict_open(ud.base);
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if is_block_char(cp) {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char(cp2) { break; }
+                j += n2;
+            }
+            emit_block_ud(s[start..j], ud.base, ix, ud) { w => F(w); };
+            i = j;
+        } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
+            F(s[i..i + 2]);
+            i += 2;
+        } else if is_space_skip(cp) {
+            F(s[i..i + n]);
+            i += n;
+        } else {
+            F(s[i..i + n]);
+            i += n;
+        }
+    }
+}
+
+fn lcut_ud(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
+    var out: const u8[:][>..] = [];
+    each_segment_ud(s, ud) { w => out.push(w); };
+    return out;
 }
 
 // Coroutine form: tokens yielded one per resume. The growable DP route
