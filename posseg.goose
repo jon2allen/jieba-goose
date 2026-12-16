@@ -327,30 +327,36 @@ fn emit_detail<F>(h: hmm_index, d: const u8[:], buf: u8[:]) {
             boff.push(piece.len);
             emit_hmm(h, d, piece, cps[..], boff[..]) { t => F(t); };
         } else {
-            // non-han: split by ([.0-9]+|[a-zA-Z0-9]+); rest char by char
+            // non-han: split by ([.0-9]+|[a-zA-Z0-9]+); non-matching runs stay one "x" token
             var p = 0;
             while p < piece.len {
                 let c, nn = decode_utf8(piece[p..]);
-                var cls = 2; // x
-                if is_num_char(c) { cls = 0; }
-                else if cjk::is_alnum_ascii(c) { cls = 1; }
-                // (cls 2 = other -> single x char)
-                if cls == 2 {
-                    F(pos_token { piece[p..p + nn], hmm_tag(h, d, 0) });
-                    p += nn;
-                } else {
-                    let st = p;
-                    var q = p;
+                let st = p;
+                var q = p + nn;
+                var tag = hmm_tag(h, d, 0);
+                if is_num_char(c) {
                     while q < piece.len {
                         let c2, n2 = decode_utf8(piece[q..]);
-                        if cls == 0 { if !is_num_char(c2) { break; } }
-                        else { if !cjk::is_alnum_ascii(c2) { break; } }
+                        if !is_num_char(c2) { break; }
                         q += n2;
                     }
-                    let tag = if cls == 0 { hmm_tag(h, d, tagid_of(h, d, "m")) } else { hmm_tag(h, d, tagid_of(h, d, "eng")) };
-                    F(pos_token { piece[st..q], tag });
-                    p = q;
+                    tag = hmm_tag(h, d, tagid_of(h, d, "m"));
+                } else if cjk::is_alnum_ascii(c) {
+                    while q < piece.len {
+                        let c2, n2 = decode_utf8(piece[q..]);
+                        if !cjk::is_alnum_ascii(c2) { break; }
+                        q += n2;
+                    }
+                    tag = hmm_tag(h, d, tagid_of(h, d, "eng"));
+                } else {
+                    while q < piece.len {
+                        let c2, n2 = decode_utf8(piece[q..]);
+                        if is_num_char(c2) || cjk::is_alnum_ascii(c2) { break; }
+                        q += n2;
+                    }
                 }
+                F(pos_token { piece[st..q], tag });
+                p = q;
             }
         }
         i = j;
@@ -447,36 +453,9 @@ fn each_pos<F>(s: u8[:], hmm: bool) {
         } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
             F(pos_token { s[i..i + 2], hmm_tag(h, HMM_BIN, 0) });
             i += 2;
-        } else if cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' {
+        } else {
             F(pos_token { s[i..i + n], hmm_tag(h, HMM_BIN, 0) });
             i += n;
-        } else {
-            // non-block single char: m / eng / x per char class
-            if is_num_char(cp) {
-                // gather num run
-                let start = i;
-                var j = i;
-                while j < s.len {
-                    let cp2, n2 = decode_utf8(s[j..]);
-                    if !is_num_char(cp2) { break; }
-                    j += n2;
-                }
-                F(pos_token { s[start..j], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "m")) });
-                i = j;
-            } else if cjk::is_alnum_ascii(cp) {
-                let start = i;
-                var j = i;
-                while j < s.len {
-                    let cp2, n2 = decode_utf8(s[j..]);
-                    if !cjk::is_alnum_ascii(cp2) { break; }
-                    j += n2;
-                }
-                F(pos_token { s[start..j], hmm_tag(h, HMM_BIN, tagid_of(h, HMM_BIN, "eng")) });
-                i = j;
-            } else {
-                F(pos_token { s[i..i + n], hmm_tag(h, HMM_BIN, 0) });
-                i += n;
-            }
         }
     }
 }
