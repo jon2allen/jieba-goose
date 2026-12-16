@@ -92,9 +92,10 @@ def main():
     ok = True
 
     base_files = [
-        ('chun_wang.txt', os.path.join(HANZI, 'chun_wang.txt')),
-        ('deng_gao.txt', os.path.join(HANZI, 'deng_gao.txt')),
-        ('mixed.txt', os.path.join(HANZI, 'mixed.txt')),
+        ('chun_wang.txt', os.path.join(HANZI, 'zh_text', 'chun_wang.txt')),
+        ('deng_gao.txt', os.path.join(HANZI, 'zh_text', 'deng_gao.txt')),
+        ('mixed.txt', os.path.join(HANZI, 'zh_text', 'mixed.txt')),
+        ('aq_zhengchuan.txt', os.path.join(HANZI, 'zh_text', 'aq_zhengchuan.txt')),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +124,7 @@ def main():
             print('=== Traditional-capable dict.txt.big (HMM=False) ===')
             big_bin = os.path.join(tmp, 'dict_big.bin')
             subprocess.run(
-                [sys.executable, os.path.join(HERE, 'gen_dict.py'), '--dict', big_dict_txt, '-o', big_bin],
+                [sys.executable, os.path.join(HANZI, 'scripts', 'gen_dict.py'), '--dict', big_dict_txt, '-o', big_bin],
                 check=True, capture_output=True, text=True)
             tok_big = jieba.Tokenizer(big_dict_txt)
             tok_big.initialize()

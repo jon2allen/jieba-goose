@@ -22,7 +22,7 @@ def goose_pos(path, hmm):
 
 def main():
     tmp = tempfile.mkdtemp()
-    tests = [os.path.join(HANZI, t) for t in ['chun_wang.txt', 'deng_gao.txt', 'mixed.txt']]
+    tests = [os.path.join(HANZI, 'zh_text', t) for t in ['chun_wang.txt', 'deng_gao.txt', 'mixed.txt', 'aq_zhengchuan.txt']]
     with open(os.path.join(tmp, 'ner_test.txt'), 'w', encoding='utf-8') as f:
         f.write('昨天李明从北京坐高铁去上海看望王芳。')
     with open(os.path.join(tmp, 'simplified_prose.txt'), 'w', encoding='utf-8') as f:
