@@ -1,4 +1,5 @@
 import std;
+import os;
 import cjk;
 fn main() {
     let text = "王小明在南京市长江大桥遇见了长江";
@@ -13,4 +14,9 @@ fn main() {
     var k2 = 0;
     while k2 < t2.len { print(t2[k2], "/"); k2 += 1; }
     print();
+    if args().len >= 2 && args()[1] == "--hmm" {
+        let toks = cjk::lcut(text, true);
+        var k = 0;
+        while k < toks.len { print(toks[k], "|"); k += 1; }
+    }
 }

@@ -15,6 +15,7 @@ import math;
 import binary;
 
 const DICT_BIN: const u8[:] = embed_file("data/dict.bin");
+const FINALSEG_BIN: const u8[:] = embed_file("data/finalseg_hmm.bin");
 
 // ---------------------------------------------------------------- width ---
 
@@ -255,6 +256,24 @@ fn each_segment<F>(s: u8[:], ud: const user_dict&) {
     each_segment_ud(s, ud) { w => F(w); };
 }
 
+// HMM=True overloads (jieba cut default): OOV single-cp runs go through the
+// finalseg BMES Viterbi.
+fn each_segment<F>(s: u8[:], hmm: bool) {
+    each_segment_ud(s, default_dict, hmm) { w => F(w); };
+}
+
+fn each_segment<F>(s: u8[:], ud: const user_dict&, hmm: bool) {
+    each_segment_ud(s, ud, hmm) { w => F(w); };
+}
+
+fn lcut(s: u8[:], hmm: bool) -> const u8[:][>..] {
+    return lcut_ud(s, default_dict, hmm);
+}
+
+fn lcut(s: u8[:], ud: const user_dict&, hmm: bool) -> const u8[:][>..] {
+    return lcut_ud(s, ud, hmm);
+}
+
 // ------------------------------------------------------- user dictionary ---
 // Overlay on the static DICT_BIN: sorted entries + word/tag byte arena on data
 // stacks. freq == 0 means "deleted": shadows a base-dict word (del_word).
@@ -429,6 +448,290 @@ fn load_userdict(text: u8[:]) {
     load_userdict(default_dict, text);
 }
 
+// ------------------------------------------------- finalseg HMM (HMM=True) ---
+// 4-state BMES Viterbi for OOV runs, matching jieba.finalseg. State ids are
+// alphabetical (B=0, E=1, M=2, S=3) so integer ">" tie-breaking matches
+// Python's max((score, state_char)). Layout of data/finalseg_hmm.bin ("JFSE"
+// v1): header 12 B, prevmask u8[4] @12, start_p f64[4] @16, trans CSR
+// (row_off u32[5], targets u8[8], pad8, probs f64[8]), emit CSR (row_off
+// u32[5], cps u16[n], pad8, probs f64[n]).
+
+const FS_MIN_FLOAT: f64 = -3.14e100;
+const FS_MIN_INF: f64 = -1.0 / 0.0;
+
+struct fs_index {
+    prevmask_at: i64, start_at: i64, toff_at: i64, ttgt_at: i64, tprob_at: i64,
+    eoff_at: i64, ecp_at: i64, eprob_at: i64,
+}
+
+fn fs_open(d: const u8[:]) -> fs_index {
+    let magic, ok = binary::read_u32le(d, 0);
+    let ver, okv = binary::read_u16le(d, 4);
+    let n, okn = binary::read_u16le(d, 6);
+    assert(ok && okv && okn && magic == 0x4553464A && ver == 1 && n == 4);
+    let prevmask_at = 12;
+    let start_at = 16;
+    let toff_at = 48;
+    let ttgt_at = toff_at + 20;
+    let e_last, _ = binary::read_u32le(d, toff_at + 16);
+    let tprob_at = (ttgt_at + e_last as i64 + 7) & -8;
+    let eoff_at = tprob_at + 8 * e_last as i64;
+    let ecp_at = eoff_at + 20;
+    let f_last, _ = binary::read_u32le(d, eoff_at + 16);
+    let eprob_at = (ecp_at + 2 * f_last as i64 + 7) & -8;
+    return fs_index { prevmask_at, start_at, toff_at, ttgt_at, tprob_at, eoff_at, ecp_at, eprob_at };
+}
+
+fn fs_start(d: const u8[:], ix: fs_index, s: i64) -> f64 {
+    return binary::f64_of_bits(binary::u64le(d, ix.start_at + 8 * s));
+}
+
+fn fs_trans(d: const u8[:], ix: fs_index, x: i64, y: i64) -> f64 {
+    let a, _ = binary::read_u32le(d, ix.toff_at + 4 * x);
+    let b, _ = binary::read_u32le(d, ix.toff_at + 4 * (x + 1));
+    var e = a as i64;
+    while e < b as i64 {
+        if d[ix.ttgt_at + e] as i64 == y {
+            return binary::f64_of_bits(binary::u64le(d, ix.tprob_at + 8 * e));
+        }
+        e += 1;
+    }
+    return FS_MIN_INF;
+}
+
+fn fs_emit(d: const u8[:], ix: fs_index, s: i64, cp: i64) -> f64 {
+    let a, _ = binary::read_u32le(d, ix.eoff_at + 4 * s);
+    let b, _ = binary::read_u32le(d, ix.eoff_at + 4 * (s + 1));
+    let bend = b as i64;
+    var lo = a as i64;
+    var hi = bend;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = binary::u16le(d, ix.ecp_at + 2 * mid) as i64;
+        if c < cp { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < bend && binary::u16le(d, ix.ecp_at + 2 * lo) as i64 == cp {
+        return binary::f64_of_bits(binary::u64le(d, ix.eprob_at + 8 * lo));
+    }
+    return FS_MIN_FLOAT;
+}
+
+// jieba.finalseg viterbi: predecessors restricted by PrevStatus bitmask,
+// final state max over E and S. Returns state id per code point.
+fn fs_viterbi(d: const u8[:], ix: fs_index, cps: i64[:]) -> u8[>..] {
+    let M = cps.len;
+    var V: f64[4];
+    var Vp: f64[4];
+    var bp: u8[>..] = [];
+    var y = 0;
+    while y < 4 { V[y] = fs_start(d, ix, y) + fs_emit(d, ix, y, cps[0]); y += 1; }
+    var t = 1;
+    while t < M {
+        var k = 0;
+        while k < 4 { Vp[k] = V[k]; V[k] = FS_MIN_FLOAT; k += 1; }
+        var y2 = 0;
+        while y2 < 4 {
+            let mask = d[ix.prevmask_at + y2] as i64;
+            var best = FS_MIN_INF;
+            var best_x: i64 = -1;
+            var x = 0;
+            while x < 4 {
+                if (mask >> x) & 1 == 1 {
+                    let cand = Vp[x] + fs_trans(d, ix, x, y2) + fs_emit(d, ix, y2, cps[t]);
+                    if cand > best || (cand == best && x > best_x) {
+                        best = cand;
+                        best_x = x;
+                    }
+                }
+                x += 1;
+            }
+            V[y2] = best;
+            bp.push(best_x as u8);
+            y2 += 1;
+        }
+        t += 1;
+    }
+    // final: max over E(1), S(3); tie -> larger id
+    var best = FS_MIN_INF;
+    var best_y: i64 = -1;
+    var fy = 1;
+    while fy < 4 {
+        if fy == 1 || fy == 3 {
+            if V[fy] > best || (V[fy] == best && fy > best_y) { best = V[fy]; best_y = fy; }
+        }
+        fy += 1;
+    }
+    var route: u8[>..] = [];
+    var s = best_y;
+    var i = M - 1;
+    while i >= 0 {
+        route.push(s as u8);
+        if i > 0 { s = bp[(i - 1) * 4 + s] as i64; }
+        i -= 1;
+    }
+    var out: u8[>..] = [];
+    var j = route.len - 1;
+    while j >= 0 { out.push(route[j]); j -= 1; }
+    return out;
+}
+
+// jieba.finalseg __cut emission: B begins a word, E/S close and emit it,
+// trailing M/B tail falls back to one final token.
+fn fs_cut_emit<F>(piece: u8[:], cps: i64[:], boff: i64[:]) {
+    let ix = fs_open(FINALSEG_BIN);
+    let route = fs_viterbi(FINALSEG_BIN, ix, cps);
+    let M = cps.len;
+    var begin = 0;
+    var nexti = 0;
+    var i = 0;
+    while i < M {
+        let st = route[i] as i64;
+        if st == 0 { begin = i; }
+        else if st == 1 {
+            F(piece[boff[begin]..boff[i + 1]]);
+            nexti = i + 1;
+        } else if st == 3 {
+            F(piece[boff[i]..boff[i + 1]]);
+            nexti = i + 1;
+        }
+        i += 1;
+    }
+    if nexti < M { F(piece[boff[nexti]..]); }
+}
+
+// del_word registers the word in jieba's finalseg Force_Split_Words; here a
+// user entry with freq == 0 forces char-by-char splitting of HMM output.
+fn ud_force_split(ud: const user_dict&, w: u8[:]) -> bool {
+    let p = ud_lower_bound(ud, w);
+    return p < ud.entries.len && compare(ud_word(ud, p), w) == 0 && ud.entries[p].freq == 0;
+}
+
+// jieba.finalseg.cut on an OOV buffer: pure-han runs go to the 4-state HMM,
+// non-han runs split by re_skip ([a-zA-Z0-9]+(?:\.\d+)?%?).
+fn finalseg_cut<F>(buf: u8[:], ud: const user_dict&) {
+    var i = 0;
+    while i < buf.len {
+        let cp, n = decode_utf8(buf[i..]);
+        let han = cp >= 0x4E00 && cp <= 0x9FD5;
+        let start = i;
+        var j = i;
+        while j < buf.len {
+            let cp2, n2 = decode_utf8(buf[j..]);
+            if (cp2 >= 0x4E00 && cp2 <= 0x9FD5) != han { break; }
+            j += n2;
+        }
+        let piece = buf[start..j];
+        if han {
+            var cps: i64[>..] = [];
+            var boff: i64[>..] = [];
+            var p = 0;
+            while p < piece.len {
+                let c, nn = decode_utf8(piece[p..]);
+                cps.push(c);
+                boff.push(p);
+                p += nn;
+            }
+            boff.push(piece.len);
+            fs_cut_emit(piece, cps[..], boff[..]) { w =>
+                if ud_force_split(ud, w) {
+                    var p2 = 0;
+                    while p2 < w.len {
+                        let c2, n2 = decode_utf8(w[p2..]);
+                        F(w[p2..p2 + n2]);
+                        p2 += n2;
+                    }
+                } else { F(w); }
+            };
+        } else {
+            var p = 0;
+            while p < piece.len {
+                let c, nn = decode_utf8(piece[p..]);
+                let st = p;
+                var q = p + nn;
+                if is_alnum_ascii(c) {
+                    while q < piece.len {
+                        let c2, n2 = decode_utf8(piece[q..]);
+                        if !is_alnum_ascii(c2) { break; }
+                        q += n2;
+                    }
+                    if q < piece.len && piece[q] == '.' {
+                        var r = q + 1;
+                        while r < piece.len && piece[r] >= '0' && piece[r] <= '9' { r += 1; }
+                        if r > q + 1 { q = r; }
+                    }
+                    if q < piece.len && piece[q] == '%' { q += 1; }
+                } else {
+                    while q < piece.len {
+                        let c2, n2 = decode_utf8(piece[q..]);
+                        if is_alnum_ascii(c2) { break; }
+                        q += n2;
+                    }
+                }
+                F(piece[st..q]);
+                p = q;
+            }
+        }
+        i = j;
+    }
+}
+
+// jieba __cut_DAG buffer flush: single-cp buffer, dict word, or finalseg.
+fn flush_hmm_buf<F>(buf: u8[:], ix: word_index, ud: const user_dict&) {
+    if codepoints(buf) == 1 { F(buf); return; }
+    if ud_has_pos_freq(ud, ix, buf) {
+        var p = 0;
+        while p < buf.len {
+            let c, nn = decode_utf8(buf[p..]);
+            F(buf[p..p + nn]);
+            p += nn;
+        }
+        return;
+    }
+    finalseg_cut(buf, ud) { w => F(w); };
+}
+
+// Walk a block's DP route and emit tokens: hmm=false is jieba
+// __cut_DAG_NO_HMM (buffer 1-byte alnum runs); hmm=true is __cut_DAG
+// (buffer single-cp runs, flush via flush_hmm_buf).
+fn walk_route<F>(blk: u8[:], route: route_entry[:], hmm: bool, ix: word_index, ud: const user_dict&) {
+    let B = blk.len;
+    var b = 0;
+    if !hmm {
+        var run_start = -1;
+        while b < B {
+            let next_b = route[b].end_byte as i64;
+            if next_b - b == 1 && is_alnum_ascii(blk[b]) {
+                if run_start < 0 { run_start = b; }
+            } else {
+                if run_start >= 0 { F(blk[run_start..b]); run_start = -1; }
+                F(blk[b..next_b]);
+            }
+            b = next_b;
+        }
+        if run_start >= 0 { F(blk[run_start..B]); }
+    } else {
+        var buf_start = -1;
+        var buf_end = 0;
+        while b < B {
+            let next_b = route[b].end_byte as i64;
+            if codepoints(blk[b..next_b]) == 1 {
+                if buf_start < 0 { buf_start = b; }
+                buf_end = next_b;
+            } else {
+                if buf_start >= 0 {
+                    flush_hmm_buf(blk[buf_start..buf_end], ix, ud) { w => F(w); };
+                    buf_start = -1;
+                }
+                F(blk[b..next_b]);
+            }
+            b = next_b;
+        }
+        if buf_start >= 0 {
+            flush_hmm_buf(blk[buf_start..buf_end], ix, ud) { w => F(w); };
+        }
+    }
+}
+
 // DP over one block consulting base dict + user overlay (dual prefix
 // narrowing; user exact match overrides base; freq==0 suppresses base match).
 fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, route: route_entry[:]) {
@@ -499,28 +802,16 @@ fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&,
     }
 }
 
-fn emit_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&) {
+fn emit_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, hmm: bool) {
     let B = blk.len;
     var route: route_entry[>..] = [];
     var k = 0;
     while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
     dp_block_ud(blk, d, ix, ud, route[..]);
-    var b = 0;
-    var run_start = -1;
-    while b < B {
-        let next_b = route[b].end_byte as i64;
-        if next_b - b == 1 && is_alnum_ascii(blk[b]) {
-            if run_start < 0 { run_start = b; }
-        } else {
-            if run_start >= 0 { F(blk[run_start..b]); run_start = -1; }
-            F(blk[b..next_b]);
-        }
-        b = next_b;
-    }
-    if run_start >= 0 { F(blk[run_start..B]); }
+    walk_route(blk, route[..], hmm, ix, ud) { w => F(w); };
 }
 
-fn each_segment_ud<F>(s: u8[:], ud: const user_dict&) {
+fn each_segment_ud<F>(s: u8[:], ud: const user_dict&, hmm: bool = false) {
     let ix = dict_open(ud.base);
     var i = 0;
     while i < s.len {
@@ -533,7 +824,7 @@ fn each_segment_ud<F>(s: u8[:], ud: const user_dict&) {
                 if !is_block_char(cp2) { break; }
                 j += n2;
             }
-            emit_block_ud(s[start..j], ud.base, ix, ud) { w => F(w); };
+            emit_block_ud(s[start..j], ud.base, ix, ud, hmm) { w => F(w); };
             i = j;
         } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
             F(s[i..i + 2]);
@@ -548,16 +839,16 @@ fn each_segment_ud<F>(s: u8[:], ud: const user_dict&) {
     }
 }
 
-fn lcut_ud(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
+fn lcut_ud(s: u8[:], ud: const user_dict&, hmm: bool = false) -> const u8[:][>..] {
     var out: const u8[:][>..] = [];
-    each_segment_ud(s, ud) { w => out.push(w); };
+    each_segment_ud(s, ud, hmm) { w => out.push(w); };
     return out;
 }
 
 // Coroutine form: tokens yielded one per resume. The growable DP route
 // lives in an inner scope; up to 128 token end offsets are batched into a
 // fixed frame buffer, since a coroutine cannot own a u8[>..] across yield.
-coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
+coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN, hmm: bool = false) yield const u8[:] {
     let ix = dict_open(d);
     // Overlay applies exactly when the base dict is the default dict; full
     // slice equality, not a length/first-byte guess. Hoisted out of the
@@ -595,29 +886,11 @@ coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
                 } else {
                     dp_block(blk, d, ix, route[..]);
                 }
-                var b = 0;
-                var run_start = -1;
-                while b < B && nb < 128 {
-                    let next_b = route[b].end_byte as i64;
-                    if next_b - b == 1 && is_alnum_ascii(blk[b]) {
-                        if run_start < 0 { run_start = b; }
-                        b = next_b;
-                    } else {
-                        if run_start >= 0 {
-                            ends[nb] = b as u32;
-                            nb += 1;
-                            run_start = -1;
-                            if nb == 128 { break; }
-                        }
-                        ends[nb] = next_b as u32;
-                        nb += 1;
-                        b = next_b;
-                    }
-                }
-                if run_start >= 0 && nb < 128 {
-                    ends[nb] = b as u32;
-                    nb += 1;
-                }
+                var cur = 0;
+                walk_route(blk, route[..], hmm, ix, default_dict) { w =>
+                    if nb < 128 { ends[nb] = (cur + w.len) as u32; nb += 1; }
+                    cur += w.len;
+                };
             }
             var prev = 0;
             var k2 = 0;

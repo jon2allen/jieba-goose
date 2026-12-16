@@ -54,10 +54,12 @@ def parse_section(block):
             toks.append(unescape_token(line[:-1]))
     return toks
 
-def goose_tokens(goose_bin, path, dict_bin=None):
+def goose_tokens(goose_bin, path, dict_bin=None, hmm=False):
     cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_segment.goose'), '--', path]
     if dict_bin:
         cmd.append(dict_bin)
+    elif hmm:
+        cmd.append('--hmm')
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     after_each = out.split('--- each_segment ---\n', 1)[1]
     each_part, coro_part = after_each.split('--- coro segments ---\n', 1)
@@ -73,10 +75,10 @@ def report_mismatch(label, want, got):
         print(f'    jieba tail: {want[len(got):][:8]}')
         print(f'    goose tail: {got[len(want):][:8]}')
 
-def check_case(goose_bin, tok_fn, name, path, dict_bin=None):
+def check_case(goose_bin, tok_fn, name, path, dict_bin=None, hmm=False):
     text = open(path, encoding='utf-8', newline='').read()
     want = list(tok_fn(text))
-    got_each, got_coro = goose_tokens(goose_bin, path, dict_bin)
+    got_each, got_coro = goose_tokens(goose_bin, path, dict_bin, hmm)
     ok_each = (want == got_each)
     ok_coro = (want == got_coro)
     status = 'MATCH' if (ok_each and ok_coro) else 'DIFF'
@@ -119,6 +121,10 @@ def main():
         for name, path in all_cases:
             ok &= check_case(goose_bin, lambda s: jieba.lcut(s, HMM=False), name, path)
 
+        print('=== Default dict.txt (HMM=True, finalseg) ===')
+        for name, path in all_cases:
+            ok &= check_case(goose_bin, lambda s: jieba.lcut(s, HMM=True), name, path, hmm=True)
+
         big_dict_txt = os.path.join(VENDORED_JIEBA, 'extra_dict', 'dict.txt.big')
         if os.path.isfile(big_dict_txt):
             print('=== Traditional-capable dict.txt.big (HMM=False) ===')
@@ -146,6 +152,18 @@ def main():
     if not match:
         print('  jieba:', ud_want)
         print('  goose:', ud_goose_toks)
+
+    # same user_dict state, HMM=True (covers finalseg Force_Split_Words via del_word)
+    ud_goose_hmm = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose'), '--', '--hmm'],
+                                  capture_output=True, text=True, check=True).stdout
+    ud_hmm_toks = [l[:-1] for l in ud_goose_hmm.splitlines() if l.endswith('|')][8:]
+    ud_want_hmm = list(jieba.lcut(ud_text, HMM=True))
+    match_h = ud_want_hmm == ud_hmm_toks
+    ok &= match_h
+    print(f'user_dict HMM=True: {"MATCH" if match_h else "DIFF"} ({len(ud_want_hmm)} vs {len(ud_hmm_toks)} tokens)')
+    if not match_h:
+        print('  jieba:', ud_want_hmm)
+        print('  goose:', ud_hmm_toks)
     print('ALL MATCH' if ok else 'MISMATCH')
     sys.exit(0 if ok else 1)
 
