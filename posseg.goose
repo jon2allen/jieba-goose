@@ -278,10 +278,10 @@ fn emit_hmm<F>(h: hmm_index, d: const u8[:], blk: u8[:], cps: i64[:], boff: i64[
         let tag = hmm_tag(h, d, hmm_tagid(h, d, st));
         if bmes == 0 { begin = i; }               // B
         else if bmes == 1 {                        // E
-            F(pos_token { blk[boff[begin]..boff[i] + (boff[i+1] - boff[i])], tag });
+            F(pos_token { blk[boff[begin]..boff[i + 1]], tag });
             nexti = i + 1;
         } else if bmes == 3 {                      // S
-            F(pos_token { blk[boff[i]..boff[i] + (boff[i+1] - boff[i])], tag });
+            F(pos_token { blk[boff[i]..boff[i + 1]], tag });
             nexti = i + 1;
         }
         i += 1;
@@ -321,10 +321,10 @@ fn emit_detail<F>(h: hmm_index, d: const u8[:], buf: u8[:]) {
             while p < piece.len {
                 let c, nn = decode_utf8(piece[p..]);
                 cps.push(c);
-                boff.push(start + p);
+                boff.push(p);
                 p += nn;
             }
-            boff.push(start + piece.len);
+            boff.push(piece.len);
             emit_hmm(h, d, piece, cps[..], boff[..]) { t => F(t); };
         } else {
             // non-han: split by ([.0-9]+|[a-zA-Z0-9]+); rest char by char
