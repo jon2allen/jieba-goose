@@ -132,7 +132,7 @@ def main():
                 ('python posseg HMM=T', ppw * 1000, 'ms'),
             ])
             graph('peak RSS (MB)', [
-                ('goose test_segment', gr, 'MB'),
+                ('goose bench_segment', gr, 'MB'),
                 ('python jieba.lcut', pr, 'MB'),
                 ('goose test_posseg HMM', gpr, 'MB'),
                 ('python posseg HMM=T', ppr, 'MB'),
@@ -155,8 +155,8 @@ def main():
         print(f'{s["txt"]:<20} {s["gw"]*1000:8.2f} {s["pw"]*1000:8.2f} {s["pw"]/s["gw"]:7.1f}x | '
               f'{s["gr"]:6.1f} {s["pr"]:6.1f} | {s["ntok"]/s["gw"]:10.0f} {s["ntok"]/s["pw"]:10.0f}')
     print()
-    print('notes: wall = whole process incl. startup; goose test_segment prints every token,')
-    print('so on large files its wall time is print-bound (compute-only seg of aq is ~10-80 ms).')
+    print('notes: wall = whole process incl. startup; the goose seg numbers come from')
+    print('bench_segment.goose (compute-only, prints a token count), so they are not print-bound.')
     print('python RSS includes interpreter + jieba dict; goose RSS has dict.bin embedded in .rodata.')
 
 if __name__ == '__main__':
