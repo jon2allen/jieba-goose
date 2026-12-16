@@ -274,6 +274,67 @@ fn lcut(s: u8[:], ud: const user_dict&, hmm: bool) -> const u8[:][>..] {
     return lcut_ud(s, ud, hmm);
 }
 
+// ------------------------------------------------------- cut_for_search ---
+// jieba cut_for_search: for each word with more than 2 code points, yield
+// every in-dict 2-gram, then every in-dict 3-gram (FREQ.get(gram) truthy;
+// user overlay included), then the word itself.
+
+fn emit_search_grams<F>(w: u8[:], ix: word_index, ud: const user_dict&) {
+    let n = codepoints(w);
+    if n > 2 {
+        var boff: i64[>..] = [];
+        var p = 0;
+        while p < w.len {
+            let c, nn = decode_utf8(w[p..]);
+            boff.push(p);
+            p += nn;
+        }
+        boff.push(w.len);
+        var i = 0;
+        while i + 2 <= n {
+            let g = w[boff[i]..boff[i + 2]];
+            if ud_has_pos_freq(ud, ix, g) { F(g); }
+            i += 1;
+        }
+        if n > 3 {
+            var j = 0;
+            while j + 3 <= n {
+                let g = w[boff[j]..boff[j + 3]];
+                if ud_has_pos_freq(ud, ix, g) { F(g); }
+                j += 1;
+            }
+        }
+    }
+    F(w);
+}
+
+fn each_for_search<F>(s: u8[:], ud: const user_dict&, hmm: bool = false) {
+    let ix = dict_open(ud.base);
+    each_segment_ud(s, ud, hmm) { w => emit_search_grams(w, ix, ud) { g => F(g); }; };
+}
+
+fn each_for_search<F>(s: u8[:], hmm: bool) {
+    each_for_search(s, default_dict, hmm) { w => F(w); };
+}
+
+fn each_for_search<F>(s: u8[:]) {
+    each_for_search(s, default_dict, false) { w => F(w); };
+}
+
+fn lcut_for_search(s: u8[:], ud: const user_dict&, hmm: bool = false) -> const u8[:][>..] {
+    var out: const u8[:][>..] = [];
+    each_for_search(s, ud, hmm) { w => out.push(w); };
+    return out;
+}
+
+fn lcut_for_search(s: u8[:], hmm: bool) -> const u8[:][>..] {
+    return lcut_for_search(s, default_dict, hmm);
+}
+
+fn lcut_for_search(s: u8[:]) -> const u8[:][>..] {
+    return lcut_for_search(s, default_dict, false);
+}
+
 // ------------------------------------------------------- user dictionary ---
 // Overlay on the static DICT_BIN: sorted entries + word/tag byte arena on data
 // stacks. freq == 0 means "deleted": shadows a base-dict word (del_word).

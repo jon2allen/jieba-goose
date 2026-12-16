@@ -125,6 +125,26 @@ def main():
         for name, path in all_cases:
             ok &= check_case(goose_bin, lambda s: jieba.lcut(s, HMM=True), name, path, hmm=True)
 
+        print('=== Default dict.txt cut_for_search (HMM=False/True) ===')
+        for hmm in (False, True):
+            for name, path in all_cases:
+                text = open(path, encoding='utf-8', newline='').read()
+                want = list(jieba.lcut_for_search(text, HMM=hmm))
+                cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_search.goose'), '--', path]
+                if hmm:
+                    cmd.append('--hmm')
+                out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+                got = parse_section(out)
+                match = want == got
+                ok &= match
+                mode = 'HMM' if hmm else 'noHMM'
+                print(f'search {mode} {name}: {"MATCH" if match else "DIFF"} ({len(want)} vs {len(got)})')
+                if not match:
+                    for i, (a, b) in enumerate(zip(want, got)):
+                        if a != b:
+                            print(f'    first diff at {i}: jieba={a!r} goose={b!r}')
+                            break
+
         big_dict_txt = os.path.join(VENDORED_JIEBA, 'extra_dict', 'dict.txt.big')
         if os.path.isfile(big_dict_txt):
             print('=== Traditional-capable dict.txt.big (HMM=False) ===')
@@ -164,6 +184,18 @@ def main():
     if not match_h:
         print('  jieba:', ud_want_hmm)
         print('  goose:', ud_hmm_toks)
+
+    # cut_for_search with the same user_dict state
+    ud_goose_s = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose'), '--', '--search'],
+                                capture_output=True, text=True, check=True).stdout
+    ud_s_toks = [l[:-1] for l in ud_goose_s.splitlines() if l.endswith('|')]
+    ud_want_s = list(jieba.lcut_for_search(ud_text, HMM=False))
+    match_s = ud_want_s == ud_s_toks
+    ok &= match_s
+    print(f'user_dict for_search: {"MATCH" if match_s else "DIFF"} ({len(ud_want_s)} vs {len(ud_s_toks)} tokens)')
+    if not match_s:
+        print('  jieba:', ud_want_s)
+        print('  goose:', ud_s_toks)
     print('ALL MATCH' if ok else 'MISMATCH')
     sys.exit(0 if ok else 1)
 

@@ -6,6 +6,12 @@ fn main() {
     cjk::add_word(cjk::default_dict, "王小明", 1000, "nr");
     cjk::del_word(cjk::default_dict, "长江");
     cjk::add_word(cjk::default_dict, "云计算平台");
+    if args().len >= 2 && args()[1] == "--search" {
+        let toks = cjk::lcut_for_search(text);
+        var k = 0;
+        while k < toks.len { print(toks[k], "|"); k += 1; }
+        return;
+    }
     let toks = cjk::lcut(text);
     var k = 0;
     while k < toks.len { print(toks[k], "|"); k += 1; }
