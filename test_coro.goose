@@ -22,6 +22,7 @@ coro fn segments(s: u8[:], words: const u8[:][:]) yield u8[:] {
 }
 
 fn main() {
+    if args().len < 2 { print("usage: test_coro <file>"); return; }
     var text: u8[>..] = [];
     if !read_file(args()[1], text) { print("cannot read"); return; }
     var words: const u8[:][>..] = ["山河", "草木", "春草", "烽火", "家書", "白頭"];

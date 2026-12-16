@@ -3,6 +3,7 @@ import os;
 import cjk;
 
 fn main() {
+    if args().len < 2 { print("usage: test_segment <file>"); return; }
     var buf: u8[>..] = [];
     if !read_file(args()[1], buf) { print("cannot read ", args()[1]); return; }
 

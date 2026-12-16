@@ -2,6 +2,7 @@ import std;
 import os;
 
 fn main() {
+    if args().len < 2 { print("usage: count_hanzi <file>"); return; }
     let path = args()[1];
     var text: u8[>..] = [];
     if !read_file(path, text) {
