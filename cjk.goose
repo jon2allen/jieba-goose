@@ -60,21 +60,21 @@ fn dict_open(d: const u8[:]) -> word_index {
     let n, ok2 = binary::read_u32le(d, 4);
     let lt, ok3 = binary::read_f64le(d, 8);
     let off_len_at = 16;
-    let log_prob_at = 16 + ((4 * n as i64 + 7) & -8);
-    let pool_at = log_prob_at + 8 * n as i64;
+    let log_prob_at = 16 + ((4 * (n as i64) + 7) & -8);
+    let pool_at = log_prob_at + 8 * (n as i64);
+    assert(ok && ok2 && ok3 && magic == 0x4344424A && pool_at <= d.len);
     return word_index { n, off_len_at, log_prob_at, pool_at, lt };
 }
 
 fn dict_word(ix: word_index, d: const u8[:], i: i64) -> const u8[:] {
-    let v, ok = binary::read_u32le(d, ix.off_len_at + 4 * i);
+    let v = binary::u32le(d, ix.off_len_at + 4 * i);
     let off = (v >> 6) as i64;
     let len = (v & 63) as i64;
     return d[ix.pool_at + off..ix.pool_at + off + len];
 }
 
 fn dict_log_prob(ix: word_index, d: const u8[:], i: i64) -> f64 {
-    let v, ok = binary::read_f64le(d, ix.log_prob_at + 8 * i);
-    return v;
+    return binary::f64_of_bits(binary::u64le(d, ix.log_prob_at + 8 * i));
 }
 
 // First index in [lo..hi) whose word >= frag (bytewise).
@@ -82,7 +82,7 @@ fn dict_lower_bound(ix: word_index, d: const u8[:], frag: u8[:], lo: i64, hi: i6
     var lo2 = lo;
     var hi2 = hi;
     while lo2 < hi2 {
-        let mid = (lo2 + hi2) / 2;
+        let mid = lo2 + (hi2 - lo2) / 2;
         if compare(dict_word(ix, d, mid), frag) < 0 { lo2 = mid + 1; } else { hi2 = mid; }
     }
     return lo2;
@@ -126,8 +126,10 @@ fn dp_block(blk: u8[:], d: const u8[:], ix: word_index, route: route_entry[:]) {
             end_b += utf8_width(blk[end_b]);
             let frag = blk[b..end_b];
             lo = dict_lower_bound(ix, d, frag, lo, hi);
-            if lo == hi || !starts_with(dict_word(ix, d, lo), frag) { break; }
-            if compare(dict_word(ix, d, lo), frag) == 0 {
+            if lo == hi { break; }
+            let w = dict_word(ix, d, lo);
+            if !starts_with(w, frag) { break; }
+            if w.len == frag.len {
                 let cand = dict_log_prob(ix, d, lo) + route[end_b].score;
                 if !matched || cand >= best_score {
                     best_score = cand;
