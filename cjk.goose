@@ -586,7 +586,9 @@ coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN) yield const u8[:] {
                 var route: route_entry[>..] = [];
                 var k = 0;
                 while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-                if d.len == default_dict.base.len && d.len > 0 && d[0] .== default_dict.base[0] {
+                // Overlay applies exactly when the base dict is the default
+                // dict; full slice equality, not a length/first-byte guess.
+                if d == default_dict.base {
                     dp_block_ud(blk, d, ix, default_dict, route[..]);
                 } else {
                     dp_block(blk, d, ix, route[..]);
