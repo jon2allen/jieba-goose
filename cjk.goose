@@ -125,6 +125,24 @@ fn dict_lower_bound(ix: word_index, d: const u8[:], frag: u8[:], lo: i64, hi: i6
     return lo2;
 }
 
+// First index in [lo..hi) whose word does not start with frag (assumes words[lo] starts with frag).
+fn dict_prefix_end(ix: word_index, d: const u8[:], frag: u8[:], lo: i64, hi: i64) -> i64 {
+    var prev = lo;
+    var step = 1;
+    while prev + step < hi && starts_with(dict_word(ix, d, prev + step), frag) {
+        prev += step;
+        step *= 2;
+    }
+    var a = prev + 1;
+    var b = prev + step;
+    if b > hi { b = hi; }
+    while a < b {
+        let mid = a + (b - a) / 2;
+        if starts_with(dict_word(ix, d, mid), frag) { a = mid + 1; } else { b = mid; }
+    }
+    return a;
+}
+
 // ------------------------------------------------------------ segmentation ---
 
 fn utf8_width(b: u8) -> i64 {
@@ -166,6 +184,7 @@ fn dp_block(blk: u8[:], d: const u8[:], ix: word_index, route: route_entry[:]) {
             if lo == hi { break; }
             let w = dict_word(ix, d, lo);
             if !starts_with(w, frag) { break; }
+            if hi == ix.num_words { hi = dict_prefix_end(ix, d, frag, lo, hi); }
             if w.len == frag.len {
                 let cand = dict_log_prob(ix, d, lo) + route[end_b].score;
                 if !matched || cand >= best_score {
@@ -188,12 +207,10 @@ fn dp_block(blk: u8[:], d: const u8[:], ix: word_index, route: route_entry[:]) {
 
 // Emit tokens of one block per jieba __cut_DAG_NO_HMM: walk route forward,
 // buffering contiguous 1-byte ASCII alnum tokens into one token.
-fn emit_block<F>(blk: u8[:], d: const u8[:], ix: word_index) {
+fn emit_block<F>(blk: u8[:], d: const u8[:], ix: word_index, route: route_entry[>..]& ) {
     let B = blk.len;
-    var route: route_entry[>..] = [];
-    var k = 0;
-    while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-    dp_block(blk, d, ix, route[..]);
+    while route.len <= B { route.push(route_entry { 0.0, 0 }); }
+    dp_block(blk, d, ix, route[..B + 1]);
     var b = 0;
     var run_start = -1;
     while b < B {
@@ -213,6 +230,7 @@ fn emit_block<F>(blk: u8[:], d: const u8[:], ix: word_index) {
 // code points for everything else.
 fn each_segment<F>(s: u8[:], d: const u8[:]) {
     let ix = dict_open(d);
+    var route: route_entry[>..] = [];
     var i = 0;
     while i < s.len {
         let cp, n = decode_utf8(s[i..]);
@@ -224,7 +242,7 @@ fn each_segment<F>(s: u8[:], d: const u8[:]) {
                 if !is_block_char(cp2) { break; }
                 j += n2;
             }
-            emit_block(s[start..j], d, ix) { w => F(w); };
+            emit_block(s[start..j], d, ix, route) { w => F(w); };
             i = j;
         } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
             F(s[i..i + 2]);
@@ -867,6 +885,9 @@ fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&,
             if lo < hi {
                 let w = dict_word(ix, d, lo);
                 base_prefix = starts_with(w, frag);
+                if base_prefix && hi == ix.num_words {
+                    hi = dict_prefix_end(ix, d, frag, lo, hi);
+                }
                 base_exact = compare(w, frag) == 0;
             }
             var user_prefix = false;
@@ -909,17 +930,16 @@ fn dp_block_ud(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&,
     }
 }
 
-fn emit_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, hmm: bool) {
+fn emit_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&, hmm: bool, route: route_entry[>..]&) {
     let B = blk.len;
-    var route: route_entry[>..] = [];
-    var k = 0;
-    while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-    dp_block_ud(blk, d, ix, ud, route[..]);
-    walk_route(blk, route[..], hmm, ix, ud) { w => F(w); };
+    while route.len <= B { route.push(route_entry { 0.0, 0 }); }
+    dp_block_ud(blk, d, ix, ud, route[..B + 1]);
+    walk_route(blk, route[..B + 1], hmm, ix, ud) { w => F(w); };
 }
 
 fn each_segment_ud<F>(s: u8[:], ud: const user_dict&, hmm: bool = false) {
     let ix = dict_open(ud.base);
+    var route: route_entry[>..] = [];
     var i = 0;
     while i < s.len {
         let cp, n = decode_utf8(s[i..]);
@@ -931,7 +951,7 @@ fn each_segment_ud<F>(s: u8[:], ud: const user_dict&, hmm: bool = false) {
                 if !is_block_char(cp2) { break; }
                 j += n2;
             }
-            emit_block_ud(s[start..j], ud.base, ix, ud, hmm) { w => F(w); };
+            emit_block_ud(s[start..j], ud.base, ix, ud, hmm, route) { w => F(w); };
             i = j;
         } else if cp == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
             F(s[i..i + 2]);
