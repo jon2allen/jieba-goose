@@ -7,3 +7,9 @@
 - `ner_test.txt` - Synthetic named-entity and OOV test fixture created for HMM/POS tagging verification.
 - `gov_report_2025.txt` - 《2025年中华人民共和国国务院政府工作报告》 (2025 State Council Government Work Report). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`, page ID `1196616`) via MediaWiki `extracts` API (`uselang=zh-cn`).
 - `cold_southern_springs.txt` - 《冷冽南泉》 (*Cold Southern Springs*). CC BY-SA 3.0; fetched from SCP Foundation Chinese Branch (`https://scp-wiki-cn.wikidot.com/cold-southern-springs`), `#page-content` paragraphs extracted.
+- `beijing_2008_olympics.txt` - 《2008年夏季奥林匹克运动会》 (2008 Beijing Summer Olympics). CC BY-SA 4.0; fetched from Chinese Wikipedia (`zh.wikipedia.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `tsinghua_1968.txt` - 《清华大学百日大武斗》 (Hundred-Day War at Tsinghua University, 1968). CC BY-SA 4.0; fetched from Chinese Wikipedia (`zh.wikipedia.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `shanghai_communique_1972.txt` - 《中华人民共和国和美利坚合众国联合公报 (1972年)》 (1972 Shanghai Communiqué). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `nixon_1971_announcement.txt` - 《美国总统尼克松关于计划访问北京的声明》 (July 1971 announcement). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `nixon_1972_arrival.txt` - 《美国总统尼克松昨日到达北京 周总理设宴欢迎尼克松总统和夫人》 (Feb 1972 *People's Daily* report). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `mao_meets_nixon_1972.txt` - 《毛泽东主席会见尼克松总统》 (Feb 1972 *People's Daily* report). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
