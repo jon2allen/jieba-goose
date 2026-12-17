@@ -161,6 +161,37 @@ fn is_block_char(cp: i64) -> bool {
 
 fn is_space_skip(cp: i64) -> bool { cp == '\r' || cp == '\n' || cp == ' ' || cp == '\t' }
 
+// Python re.U \s: ASCII ws + Unicode whitespace (incl. U+3000 ideographic space).
+fn is_py_ws(cp: i64) -> bool {
+    if cp == '\t' || cp == '\n' || cp == 0x0B || cp == 0x0C || cp == '\r' || cp == ' ' { return true; }
+    (cp >= 0x1C && cp <= 0x1F) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+    cp == 0x205F || cp == 0x3000
+}
+
+// Non-han gap handling for cut_all: jieba.cut does re_skip.split(gap) with
+// re_skip = (\r\n|\s) (capturing), and in cut_all mode yields EVERY piece whole,
+// including the empty boundary pieces re.split produces. Replicated here.
+fn emit_all_gap<F>(s: u8[:], start: i64, j: i64) {
+    var prev = start;
+    var p = start;
+    while p < j {
+        let cp, n = decode_utf8(s[p..]);
+        var ws_len: i64 = 0;
+        if cp == '\r' && p + 1 < j && s[p + 1] == '\n' { ws_len = 2; }
+        else if is_py_ws(cp) { ws_len = n; }
+        if ws_len > 0 {
+            F(s[prev..p]);
+            F(s[p..p + ws_len]);
+            prev = p + ws_len;
+            p = prev;
+        } else {
+            p += n;
+        }
+    }
+    F(s[prev..j]);
+}
+
 struct route_entry { score: f64, end_byte: u32 }
 
 // Fused backward DP over one re_han block, in pure UTF-8 byte space.
@@ -351,6 +382,205 @@ fn lcut_for_search(s: u8[:], hmm: bool) -> const u8[:][>..] {
 
 fn lcut_for_search(s: u8[:]) -> const u8[:][>..] {
     return lcut_for_search(s, default_dict, false);
+}
+
+// ------------------------------------------------------------- cut_all ---
+// jieba cut(cut_all=True) / lcut(..., cut_all=True): enumerate every DAG edge
+// (all dictionary words at each position); no DP route, no HMM. Mirrors Python
+// __cut_all exactly, including old_j suppression and [a-zA-Z0-9] run merging.
+// Byte-space port: Python's inclusive char index j maps to exclusive byte end
+// end_b, so "k > old_j" becomes "b >= old_end" and "j > k" becomes a match
+// spanning more than one char.
+
+fn emit_all_block<F>(blk: u8[:], d: const u8[:], ix: word_index) {
+    let B = blk.len;
+    var old_end: i64 = -1;
+    var eng_scan = false;
+    var eng_start: i64 = -1;
+    var b = 0;
+    while b < B {
+        let cp, n = decode_utf8(blk[b..]);
+        if eng_scan && !is_alnum_ascii(cp) {
+            eng_scan = false;
+            F(blk[eng_start..b]);
+        }
+        var lo = 0;
+        var hi = ix.num_words;
+        let first_w = utf8_width(blk[b]);
+        var has_multi = false;
+        var end_b = b;
+        while end_b < B {
+            end_b += utf8_width(blk[end_b]);
+            let frag = blk[b..end_b];
+            lo = dict_lower_bound(ix, d, frag, lo, hi);
+            if lo == hi { break; }
+            let w = dict_word(ix, d, lo);
+            if !starts_with(w, frag) { break; }
+            if hi == ix.num_words { hi = dict_prefix_end(ix, d, frag, lo, hi); }
+            if w.len == frag.len {
+                if end_b - b > first_w {
+                    F(blk[b..end_b]);
+                    old_end = end_b;
+                    has_multi = true;
+                }
+                lo += 1;
+            }
+        }
+        if !has_multi && b >= old_end {
+            if is_alnum_ascii(cp) {
+                if !eng_scan { eng_scan = true; eng_start = b; }
+            } else {
+                F(blk[b..b + n]);
+            }
+            old_end = b + n;
+        }
+        b += n;
+    }
+    if eng_scan { F(blk[eng_start..B]); }
+}
+
+// Same with the user-dict overlay: user exact match overrides base, freq==0
+// shadows a base match (mirrors dp_block_ud's dual prefix walk).
+fn emit_all_block_ud<F>(blk: u8[:], d: const u8[:], ix: word_index, ud: const user_dict&) {
+    let B = blk.len;
+    var old_end: i64 = -1;
+    var eng_scan = false;
+    var eng_start: i64 = -1;
+    var b = 0;
+    while b < B {
+        let cp, n = decode_utf8(blk[b..]);
+        if eng_scan && !is_alnum_ascii(cp) {
+            eng_scan = false;
+            F(blk[eng_start..b]);
+        }
+        var lo = 0;
+        var hi = ix.num_words;
+        var ulo = 0;
+        let uhi = ud.entries.len;
+        let first_w = utf8_width(blk[b]);
+        var has_multi = false;
+        var end_b = b;
+        while end_b < B {
+            end_b += utf8_width(blk[end_b]);
+            let frag = blk[b..end_b];
+            lo = dict_lower_bound(ix, d, frag, lo, hi);
+            ulo = ud_lower_bound_from(ud, frag, ulo, uhi);
+            var base_prefix = false;
+            var base_exact = false;
+            if lo < hi {
+                let w = dict_word(ix, d, lo);
+                base_prefix = starts_with(w, frag);
+                if base_prefix && hi == ix.num_words { hi = dict_prefix_end(ix, d, frag, lo, hi); }
+                base_exact = compare(w, frag) == 0;
+            }
+            var user_prefix = false;
+            var user_exact = false;
+            var user_freq: i64 = 0;
+            if ulo < uhi {
+                let w = ud_word(ud, ulo);
+                user_prefix = starts_with(w, frag);
+                if compare(w, frag) == 0 { user_exact = true; user_freq = ud.entries[ulo].freq; }
+            }
+            if !base_prefix && !user_prefix { break; }
+            if user_exact {
+                if user_freq > 0 && end_b - b > first_w {
+                    F(blk[b..end_b]);
+                    old_end = end_b;
+                    has_multi = true;
+                }
+                ulo += 1;
+            } else if base_exact {
+                if end_b - b > first_w {
+                    F(blk[b..end_b]);
+                    old_end = end_b;
+                    has_multi = true;
+                }
+                lo += 1;
+            }
+        }
+        if !has_multi && b >= old_end {
+            if is_alnum_ascii(cp) {
+                if !eng_scan { eng_scan = true; eng_start = b; }
+            } else {
+                F(blk[b..b + n]);
+            }
+            old_end = b + n;
+        }
+        b += n;
+    }
+    if eng_scan { F(blk[eng_start..B]); }
+}
+
+fn each_all_ud<F>(s: u8[:], ud: const user_dict&) {
+    let ix = dict_open(ud.base);
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if is_block_char(cp) {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char(cp2) { break; }
+                j += n2;
+            }
+            emit_all_block_ud(s[start..j], ud.base, ix, ud) { w => F(w); };
+            i = j;
+        } else {
+            var j2 = i;
+            while j2 < s.len {
+                let cp2, n2 = decode_utf8(s[j2..]);
+                if is_block_char(cp2) { break; }
+                j2 += n2;
+            }
+            emit_all_gap(s, i, j2) { w => F(w); };
+            i = j2;
+        }
+    }
+}
+
+fn each_all<F>(s: u8[:], d: const u8[:]) {
+    let ix = dict_open(d);
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if is_block_char(cp) {
+            let start = i;
+            var j = i;
+            while j < s.len {
+                let cp2, n2 = decode_utf8(s[j..]);
+                if !is_block_char(cp2) { break; }
+                j += n2;
+            }
+            emit_all_block(s[start..j], d, ix) { w => F(w); };
+            i = j;
+        } else {
+            var j2 = i;
+            while j2 < s.len {
+                let cp2, n2 = decode_utf8(s[j2..]);
+                if is_block_char(cp2) { break; }
+                j2 += n2;
+            }
+            emit_all_gap(s, i, j2) { w => F(w); };
+            i = j2;
+        }
+    }
+}
+
+fn each_all<F>(s: u8[:]) {
+    each_all_ud(s, default_dict) { w => F(w); };
+}
+
+fn lcut_all(s: u8[:]) -> const u8[:][>..] {
+    var out: const u8[:][>..] = [];
+    each_all(s, DICT_BIN) { w => out.push(w); };
+    return out;
+}
+
+fn lcut_all(s: u8[:], ud: const user_dict&) -> const u8[:][>..] {
+    var out: const u8[:][>..] = [];
+    each_all_ud(s, ud) { w => out.push(w); };
+    return out;
 }
 
 // ------------------------------------------------------------ tokenize ---
