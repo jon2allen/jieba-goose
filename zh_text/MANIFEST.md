@@ -13,3 +13,4 @@
 - `nixon_1971_announcement.txt` - 《美国总统尼克松关于计划访问北京的声明》 (July 1971 announcement). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
 - `nixon_1972_arrival.txt` - 《美国总统尼克松昨日到达北京 周总理设宴欢迎尼克松总统和夫人》 (Feb 1972 *People's Daily* report). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
 - `mao_meets_nixon_1972.txt` - 《毛泽东主席会见尼克松总统》 (Feb 1972 *People's Daily* report). Public domain; fetched from Chinese Wikisource (`zh.wikisource.org`) via MediaWiki `extracts` API (`uselang=zh-cn`).
+- `zhongguo_xiaoshuo_shilue.txt` - 《中國小說史略》 (*A Brief History of Chinese Fiction*, Lu Xun / 魯迅, 1923-1924). Public domain; sourced from Project Gutenberg (eBook #25559), headers/footers stripped.
