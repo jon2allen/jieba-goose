@@ -1,0 +1,2142 @@
+//! The Jieba Chinese Word Segmentation Implemented in Rust.
+//!
+//! ## Installation
+//!
+//! Add it to your `Cargo.toml`:
+//!
+//! ```toml
+//! [dependencies]
+//! jieba-rs = "0.12"
+//! ```
+//!
+//! ## Example
+//!
+//! ```rust
+//! # #[cfg(feature = "default-dict")] {
+//! use jieba_rs::Jieba;
+//!
+//! let jieba = Jieba::new();
+//! let words = jieba.cut("我们中出了一个叛徒", false);
+//! let words: Vec<&str> = words.iter().map(|t| t.word).collect();
+//! assert_eq!(words, vec!["我们", "中", "出", "了", "一个", "叛徒"]);
+//! # }
+//! ```
+//!
+//! ```rust
+//! # #[cfg(all(feature = "default-dict", feature = "tfidf"))] {
+//! use jieba_rs::Jieba;
+//! use jieba_rs::{TfIdf, KeywordExtract};
+//!
+//! fn main() {
+//!     let jieba = Jieba::new();
+//!     let keyword_extractor = TfIdf::default();
+//!     let top_k = keyword_extractor.extract_keywords(
+//!         &jieba,
+//!         "今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。后天纽约的天气不好，昨天纽约的天气也不好，北京烤鸭真好吃",
+//!         3,
+//!         vec![],
+//!     );
+//!     println!("{:?}", top_k);
+//! }
+//! # }
+//! ```
+//!
+//! ```rust
+//! # #[cfg(all(feature = "default-dict", feature = "textrank"))] {
+//! use jieba_rs::Jieba;
+//! use jieba_rs::{TextRank, KeywordExtract};
+//!
+//! fn main() {
+//!     let jieba = Jieba::new();
+//!     let keyword_extractor = TextRank::default();
+//!     let top_k = keyword_extractor.extract_keywords(
+//!         &jieba,
+//!         "此外，公司拟对全资子公司吉林欧亚置业有限公司增资4.3亿元，增资后，吉林欧亚置业注册资本由7000万元增加到5亿元。吉林欧亚置业主要经营范围为房地产开发及百货零售等业务。目前在建吉林欧亚城市商业综合体项目。2013年，实现营业收入0万元，实现净利润-139.13万元。",
+//!         6,
+//!         vec![String::from("ns"), String::from("n"), String::from("vn"), String::from("v")],
+//!     );
+//!     println!("{:?}", top_k);
+//! }
+//! # }
+//! ```
+//!
+//! ## Enabling Additional Features
+//!
+//! * `default-dict` feature enables embedded dictionary, this feature is enabled by default
+//! * `tfidf` feature enables TF-IDF keywords extractor
+//! * `textrank` feature enables TextRank keywords extractor
+//!
+//! ```toml
+//! [dependencies]
+//! jieba-rs = { version = "0.12", features = ["tfidf", "textrank"] }
+//! ```
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::BufRead;
+#[cfg(feature = "default-dict")]
+use std::mem::MaybeUninit;
+
+#[cfg(feature = "ts-rs")]
+pub use ts_rs;
+#[cfg(target_family = "wasm")]
+use {
+    serde::{Deserialize, Serialize},
+    wasm_bindgen::prelude::*,
+};
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
+
+pub use crate::errors::Error;
+pub use crate::hmm::HmmModel;
+#[cfg(feature = "textrank")]
+pub use crate::keywords::textrank::TextRank;
+#[cfg(feature = "tfidf")]
+pub use crate::keywords::tfidf::TfIdf;
+#[cfg(any(feature = "tfidf", feature = "textrank"))]
+pub use crate::keywords::{DEFAULT_STOP_WORDS, Keyword, KeywordExtract, KeywordExtractConfig};
+
+mod dict;
+mod errors;
+mod hmm;
+#[cfg(any(feature = "tfidf", feature = "textrank"))]
+mod keywords;
+mod posseg;
+#[cfg(feature = "default-dict")]
+mod posseg_format;
+mod scratch;
+mod simd;
+mod splitter;
+#[cfg(feature = "default-dict")]
+mod static_dict;
+mod trie;
+mod unicode;
+
+/// Benchmark support only, not part of the public API.
+#[doc(hidden)]
+#[cfg(feature = "default-dict")]
+pub fn __bench_load_posseg_data() -> impl Sized {
+    posseg::load_posseg_data()
+}
+
+#[cfg(feature = "default-dict")]
+include_flate::flate!(static DEFAULT_DICT: str from "src/data/dict.txt" with zstd);
+
+#[cfg(feature = "default-dict")]
+use dict::StaticRouteScratch;
+pub(crate) use dict::TagHint;
+use dict::{Dict, DynamicDict, take_dyn_scratch};
+#[cfg(feature = "default-dict")]
+use splitter::BLOCK_STACK_CAP;
+use splitter::{BlockBuf, FastBlock, FastSplitter, MatchedBlock};
+#[cfg(feature = "default-dict")]
+use static_dict::{RouteStep as StaticRouteStep, StaticDict};
+use unicode::{char_count, is_skip_connector, utf8_char_len};
+
+/// Position of an emitted token inside its originating matched block.
+#[derive(Clone, Copy)]
+pub(crate) struct MatchedPos<'a, 'b> {
+    pub(crate) block: &'b MatchedBlock<'a, 'b>,
+    pub(crate) char_idx: usize,
+}
+
+/// Initial capacity for a result vector over `sentence`: generous for a
+/// short input, so that segmenting a sentence allocates once, but bounded,
+/// so that a long input with few tokens does not hand back a mostly empty
+/// allocation.
+#[inline(always)]
+fn output_capacity(sentence: &str) -> usize {
+    const MAX_INITIAL_CAPACITY: usize = 1 << 12;
+    (sentence.len() / 2).min(MAX_INITIAL_CAPACITY)
+}
+
+/// Tokenize mode.
+#[cfg_attr(target_family = "wasm", wasm_bindgen)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenizeMode {
+    /// Default mode.
+    Default,
+    /// Search mode.
+    Search,
+}
+
+/// A segmented token with character and byte offsets.
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(target_family = "wasm", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Token<'a> {
+    /// Word slice.
+    pub word: &'a str,
+    /// Unicode start position.
+    pub start: usize,
+    /// Unicode end position.
+    pub end: usize,
+    /// Byte start position.
+    pub byte_start: usize,
+    /// Byte end position.
+    pub byte_end: usize,
+}
+
+/// A POS-tagged word with character and byte offsets.
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(target_family = "wasm", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Tag<'a> {
+    /// Word slice.
+    pub word: &'a str,
+    /// POS tag.
+    pub tag: &'a str,
+    /// Unicode start position.
+    pub start: usize,
+    /// Unicode end position.
+    pub end: usize,
+    /// Byte start position.
+    pub byte_start: usize,
+    /// Byte end position.
+    pub byte_end: usize,
+}
+
+/// Jieba Chinese word segmenter.
+#[derive(Clone)]
+pub struct Jieba {
+    dict: Dict,
+    hmm_model: Option<HmmModel>,
+}
+
+impl fmt::Debug for Jieba {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (records_len, total) = self.dict.stats();
+        f.debug_struct("Jieba")
+            .field("records_len", &records_len)
+            .field("total_freq", &total)
+            .finish()
+    }
+}
+
+#[cfg(feature = "default-dict")]
+impl Default for Jieba {
+    fn default() -> Self {
+        Jieba::new()
+    }
+}
+
+#[inline(always)]
+fn tok<'a>(word: &'a str, start: usize, end: usize, byte_start: usize) -> Token<'a> {
+    Token {
+        word,
+        start,
+        end,
+        byte_start,
+        byte_end: byte_start + word.len(),
+    }
+}
+
+#[inline(always)]
+fn emit_unmatched<'a>(block: &'a str, base: usize, char_offset: &mut usize, mut emit: impl FnMut(Token<'a>)) {
+    let bytes = block.as_bytes();
+    let len = block.len();
+    let block_byte_start = block.as_ptr() as usize - base;
+    let mut i = 0;
+    while i < len {
+        // SAFETY: `i < len` is on a UTF-8 char boundary.
+        let b = unsafe { *bytes.get_unchecked(i) };
+        let is_crlf = b == b'\r' && i + 1 < len && {
+            // SAFETY: `i + 1 < len` was checked above.
+            unsafe { *bytes.get_unchecked(i + 1) == b'\n' }
+        };
+        let (clen, chars) = if is_crlf { (2, 2) } else { (utf8_char_len(b), 1) };
+        let start = *char_offset;
+        *char_offset = start + chars;
+        // SAFETY: `i..i + clen` is a valid UTF-8 slice within `block`.
+        emit(tok(
+            unsafe { block.get_unchecked(i..i + clen) },
+            start,
+            *char_offset,
+            block_byte_start + i,
+        ));
+        i += clen;
+    }
+}
+
+#[inline(always)]
+fn walk_blocks<'a, E: FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>)>(
+    sentence: &'a str,
+    emit: &mut E,
+    mut on_matched: impl FnMut(&MatchedBlock<'a, '_>, usize, &mut usize, &mut E),
+) {
+    let base = sentence.as_ptr() as usize;
+    let mut char_offset = 0;
+    let mut buf = BlockBuf::new();
+    let mut splitter = FastSplitter::<true>::new(sentence);
+    while let Some(fb) = splitter.next_block(&mut buf) {
+        match fb {
+            FastBlock::Matched(b) => on_matched(&b, base, &mut char_offset, emit),
+            FastBlock::Unmatched(block) => {
+                emit_unmatched(block, base, &mut char_offset, |t| emit(t, TagHint::NONE, None));
+            }
+        }
+    }
+}
+
+impl Jieba {
+    /// Create a new instance with an empty dictionary.
+    pub fn empty() -> Self {
+        Jieba {
+            dict: Dict::empty(),
+            hmm_model: None,
+        }
+    }
+
+    /// Create a new instance with the embedded default dictionary (`default-dict` feature).
+    #[cfg(feature = "default-dict")]
+    pub fn new() -> Self {
+        Jieba {
+            dict: Dict::default_static(),
+            hmm_model: None,
+        }
+    }
+
+    /// Create a new instance loaded from `dict`.
+    pub fn with_dict<R: BufRead>(dict: &mut R) -> Result<Self, Error> {
+        let mut instance = Self::empty();
+        instance.load_dict(dict)?;
+        Ok(instance)
+    }
+
+    /// Load the embedded default dictionary (`default-dict` feature).
+    ///
+    /// ```
+    /// use jieba_rs::Jieba;
+    /// let mut instance = Jieba::empty();
+    /// instance.load_default_dict();
+    /// assert!(instance.has_word("我们"));
+    /// ```
+    #[cfg(feature = "default-dict")]
+    pub fn load_default_dict(&mut self) {
+        self.dict.load_default_dict();
+    }
+
+    /// Set a custom HMM model for out-of-vocabulary segmentation.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "default-dict")] {
+    /// use std::{fs::File, io::BufReader};
+    /// use jieba_rs::{HmmModel, Jieba};
+    /// let mut jieba = Jieba::new();
+    /// jieba.set_hmm_model(HmmModel::load(&mut BufReader::new(File::open("my_hmm.model").unwrap())).unwrap());
+    /// # }
+    /// ```
+    pub fn set_hmm_model(&mut self, model: HmmModel) {
+        self.hmm_model = Some(model);
+    }
+
+    /// Clear all dictionary entries.
+    ///
+    /// ```
+    /// # #[cfg(feature = "default-dict")] {
+    /// use jieba_rs::Jieba;
+    /// let mut instance = Jieba::new();
+    /// instance.clear();
+    /// assert!(!instance.has_word("我们"));
+    /// # }
+    /// ```
+    pub fn clear(&mut self) {
+        self.dict.clear();
+    }
+
+    /// Add `word` to the dictionary (using `suggest_freq` if `freq` is `None`), returning its frequency.
+    pub fn add_word(&mut self, word: &str, freq: Option<usize>, tag: Option<&str>) -> usize {
+        if word.is_empty() {
+            return 0;
+        }
+        let freq = freq.unwrap_or_else(|| self.suggest_freq(word));
+        self.dict.add_word(word, freq, tag.unwrap_or(""));
+        freq
+    }
+
+    /// Return whether `word` exists in the dictionary.
+    pub fn has_word(&self, word: &str) -> bool {
+        self.dict.has_word(word)
+    }
+
+    /// Merge dictionary entries from `dict` into the current dictionary.
+    pub fn load_dict<R: BufRead>(&mut self, dict: &mut R) -> Result<(), Error> {
+        self.dict.load_dict(dict)
+    }
+
+    fn get_word_freq(&self, word: &str, default: usize) -> usize {
+        self.dict.word_freq(word, default)
+    }
+
+    /// Suggest a word frequency to force `segment` to be joined or split.
+    pub fn suggest_freq(&self, segment: &str) -> usize {
+        let logtotal = self.dict.log_total();
+        let logfreq = self
+            .cut(segment, false)
+            .iter()
+            .fold(0f64, |f, t| f + (self.get_word_freq(t.word, 1) as f64).ln() - logtotal);
+        std::cmp::max((logfreq + logtotal).exp() as usize + 1, self.get_word_freq(segment, 1))
+    }
+
+    #[inline(always)]
+    fn make_token<'a>(word: &'a str, base: usize, char_offset: &mut usize, count: usize) -> Token<'a> {
+        let start = *char_offset;
+        *char_offset = start + count;
+        tok(word, start, *char_offset, word.as_ptr() as usize - base)
+    }
+
+    #[inline(always)]
+    fn hmm_cut<'a>(
+        &self,
+        b: &MatchedBlock<'a, '_>,
+        x: usize,
+        y: usize,
+        words: &mut impl FnMut(&'a str, TagHint, usize, usize),
+    ) {
+        let mut pos = x;
+        let mut sink = |w: &'a str, count: usize| {
+            words(w, TagHint::NONE, count, pos);
+            pos += count;
+        };
+        match &self.hmm_model {
+            Some(m) => hmm::cut_block(b, x, y, &mut sink, m),
+            None => hmm::cut_block(b, x, y, &mut sink, &hmm::BuiltinHmm),
+        }
+    }
+
+    /// Walk DP route steps across a matched block and emit tokens.
+    ///
+    /// Consecutive 1-character steps are buffered in `left..x`:
+    /// - When `HMM == false`, only ASCII alphanumerics are buffered so runs like
+    ///   `abc123` stay merged into one token.
+    /// - When `HMM == true`, all 1-character steps are buffered; a multi-char run
+    ///   is delegated to HMM unless the whole run is already in the dictionary
+    ///   (in which case each character is emitted individually, matching Python jieba).
+    #[inline(always)]
+    fn emit_steps<'a, const HMM: bool>(
+        &self,
+        b: &MatchedBlock<'a, '_>,
+        byte_at: impl Fn(usize) -> usize,
+        step_at: impl Fn(usize) -> (usize, TagHint),
+        in_dict: impl Fn(usize, usize) -> bool,
+        sink: &mut impl FnMut(&'a str, TagHint, usize, usize),
+    ) {
+        let n = b.chars.len();
+        let slice = |x, y| {
+            // SAFETY: `byte_at(x)..byte_at(y)` is a valid char-boundary range inside `b.text`.
+            unsafe { b.text.get_unchecked(byte_at(x)..byte_at(y)) }
+        };
+        if !HMM && !b.has_ascii {
+            let mut x = 0;
+            while x < n {
+                let (len, hint) = step_at(x);
+                sink(slice(x, x + len), hint, len, x);
+                x += len;
+            }
+            return;
+        }
+        let mut x = 0;
+        let mut left = None;
+        while x < n {
+            let (len, hint) = step_at(x);
+            if len == 1
+                && (HMM || {
+                    // SAFETY: `x < n == b.chars.len()`.
+                    let c = unsafe { *b.chars.get_unchecked(x) };
+                    c < 128 && (c as u8).is_ascii_alphanumeric()
+                })
+            {
+                left.get_or_insert(x);
+                x += 1;
+                if x < n {
+                    continue;
+                }
+            }
+            if let Some(s) = left.take() {
+                if !HMM || x - s == 1 {
+                    let buffered_hint = if x - s == 1 { step_at(s).1 } else { TagHint::NONE };
+                    sink(slice(s, x), buffered_hint, x - s, s);
+                } else if !in_dict(s, x) {
+                    self.hmm_cut(b, s, x, sink);
+                } else {
+                    for p in s..x {
+                        sink(slice(p, p + 1), step_at(p).1, 1, p);
+                    }
+                }
+                if x == n {
+                    break;
+                }
+            }
+            sink(slice(x, x + len), hint, len, x);
+            x += len;
+        }
+    }
+
+    #[cfg(feature = "default-dict")]
+    #[inline(always)]
+    fn cut_static_loop<'a, const HMM: bool>(
+        &self,
+        sd: &StaticDict,
+        sentence: &'a str,
+        emit: &mut impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
+    ) {
+        let mut stack_probs = [MaybeUninit::<f64>::uninit(); BLOCK_STACK_CAP + 1];
+        let mut stack_steps = [MaybeUninit::<StaticRouteStep>::uninit(); BLOCK_STACK_CAP];
+        let mut route_scratch = StaticRouteScratch::new();
+        walk_blocks(sentence, emit, |b, base, char_offset, emit| {
+            let n = b.chars.len();
+            let steps = if n <= BLOCK_STACK_CAP {
+                // SAFETY: `n <= BLOCK_STACK_CAP`, so stack slices have lengths `n + 1` and `n`.
+                unsafe { sd.calc_route_u16_slice(b.chars, &mut stack_probs[..=n], &mut stack_steps[..n]) }
+            } else {
+                route_scratch.calc_route_heap(sd, b.chars)
+            };
+            let step_at = |x: usize| {
+                // SAFETY: `x < n == steps.len()`.
+                let s = unsafe { *steps.get_unchecked(x) };
+                (s.len(), TagHint::from_static_tag(s.tag_id()))
+            };
+            let in_dict = |x, y| sd.get_u16_iter(b.chars[x..y].iter().copied()).is_some();
+            let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                emit(
+                    Self::make_token(w, base, char_offset, c),
+                    hint,
+                    Some(MatchedPos { block: b, char_idx }),
+                );
+            };
+            if b.offsets.is_empty() {
+                self.emit_steps::<HMM>(b, |k| k * 3, step_at, in_dict, &mut sink);
+            } else {
+                // SAFETY: `b.offsets.len() == n + 1` and `k <= n`.
+                let at = |k| unsafe { *b.offsets.get_unchecked(k) as usize };
+                self.emit_steps::<HMM>(b, at, step_at, in_dict, &mut sink);
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn cut_each_dyn_nonempty<'a>(
+        &self,
+        dd: &DynamicDict,
+        sentence: &'a str,
+        hmm: bool,
+        mut emit: impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
+    ) {
+        let mut scratch = take_dyn_scratch();
+        walk_blocks(sentence, &mut emit, |b, base, char_offset, emit| {
+            scratch.chars.clear();
+            scratch.chars.extend(b.text.char_indices().map(|(o, c)| (o as u32, c)));
+            let dict::DynScratch { chars, route } = &mut *scratch;
+            dd.calc(chars, route);
+            let step_at = |x: usize| (route[x].end - x, route[x].hint);
+            let in_dict = |x, y| dd.contains_live(b.slice(x, y));
+            let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                emit(
+                    Self::make_token(w, base, char_offset, c),
+                    hint,
+                    Some(MatchedPos { block: b, char_idx }),
+                );
+            };
+            if hmm {
+                self.emit_steps::<true>(b, |k| b.byte_at(k), step_at, in_dict, &mut sink);
+            } else {
+                self.emit_steps::<false>(b, |k| b.byte_at(k), step_at, in_dict, &mut sink);
+            }
+        });
+    }
+
+    #[inline(always)]
+    pub(crate) fn cut_each<'a>(
+        &self,
+        sentence: &'a str,
+        hmm: bool,
+        mut emit: impl FnMut(Token<'a>, TagHint, Option<MatchedPos<'a, '_>>),
+    ) {
+        match &self.dict {
+            #[cfg(feature = "default-dict")]
+            Dict::Static(sd) if hmm => self.cut_static_loop::<true>(sd, sentence, &mut emit),
+            #[cfg(feature = "default-dict")]
+            Dict::Static(sd) => self.cut_static_loop::<false>(sd, sentence, &mut emit),
+            Dict::Dynamic(dd) if dd.is_empty() && hmm => {
+                walk_blocks(sentence, &mut emit, |b, base, char_offset, emit| {
+                    let mut sink = |w: &'a str, hint: TagHint, c: usize, char_idx: usize| {
+                        emit(
+                            Self::make_token(w, base, char_offset, c),
+                            hint,
+                            Some(MatchedPos { block: b, char_idx }),
+                        );
+                    };
+                    if b.chars.len() == 1 {
+                        sink(b.text, TagHint::NONE, 1, 0);
+                    } else {
+                        self.hmm_cut(b, 0, b.chars.len(), &mut sink);
+                    }
+                })
+            }
+            Dict::Dynamic(dd) => self.cut_each_dyn_nonempty(dd, sentence, hmm, emit),
+        }
+    }
+
+    /// Cut `sentence` into tokens (enabling HMM for unknown words when `hmm` is `true`).
+    #[inline]
+    pub fn cut<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
+        let mut tokens = Vec::with_capacity(output_capacity(sentence));
+        self.cut_each(sentence, hmm, |token, _, _| tokens.push(token));
+        tokens
+    }
+
+    /// Cut `sentence`, returning all possible dictionary words.
+    pub fn cut_all<'a>(&self, sentence: &'a str) -> Vec<Token<'a>> {
+        let base = sentence.as_ptr() as usize;
+        let mut char_offset = 0;
+        let mut buf = BlockBuf::new();
+        let mut tokens = Vec::with_capacity(output_capacity(sentence));
+        let mut splitter = FastSplitter::<false>::new(sentence);
+        let is_skip = |c: u8| !c.is_ascii_alphanumeric() && !matches!(c, b'+' | b'#' | b'\n');
+
+        while let Some(fb) = splitter.next_block(&mut buf) {
+            match fb {
+                FastBlock::Matched(b) => {
+                    let block_byte_start = b.text.as_ptr() as usize - base;
+                    let char_start = char_offset;
+                    char_offset += b.chars.len();
+                    let mut covered = 0;
+                    let emit_fallback = |tokens: &mut Vec<Token<'a>>, covered: &mut usize, up_to: usize| {
+                        while *covered < up_to {
+                            let idx = *covered;
+                            let c0 = b.byte_at(idx);
+                            let c1 = b.byte_at(idx + 1);
+                            // SAFETY: `c0..c1` is a valid char-boundary range inside `b.text`.
+                            tokens.push(tok(
+                                unsafe { b.text.get_unchecked(c0..c1) },
+                                char_start + idx,
+                                char_start + idx + 1,
+                                block_byte_start + c0,
+                            ));
+                            *covered = idx + 1;
+                        }
+                    };
+                    let mut push = |i: usize, e: usize, r0: usize, r1: usize| {
+                        if covered < i {
+                            emit_fallback(&mut tokens, &mut covered, i);
+                        }
+                        // SAFETY: `r0..r1` is a valid char-boundary range inside `b.text`.
+                        tokens.push(tok(
+                            unsafe { b.text.get_unchecked(r0..r1) },
+                            char_start + i,
+                            char_start + e,
+                            block_byte_start + r0,
+                        ));
+                        covered = covered.max(e);
+                    };
+                    self.dict.for_each_prefix_in_block(&b, &mut push);
+                    emit_fallback(&mut tokens, &mut covered, b.chars.len());
+                }
+                FastBlock::Unmatched(block) => {
+                    let bytes = block.as_bytes();
+                    let len = block.len();
+                    let block_byte_start = block.as_ptr() as usize - base;
+                    let mut i = 0;
+                    while i < len {
+                        // SAFETY: `i < len` is on a UTF-8 char boundary.
+                        let b0 = unsafe { *bytes.get_unchecked(i) };
+                        let sb = i;
+                        let count = if b0 < 0x80 && !is_skip(b0) {
+                            // SAFETY: loop guards `i < len`.
+                            while i < len && !is_skip(unsafe { *bytes.get_unchecked(i) }) {
+                                i += 1;
+                            }
+                            i - sb
+                        } else {
+                            i += utf8_char_len(b0);
+                            1
+                        };
+                        let start = char_offset;
+                        char_offset = start + count;
+                        // SAFETY: `sb..i` is a valid UTF-8 slice within `block`.
+                        tokens.push(tok(
+                            unsafe { block.get_unchecked(sb..i) },
+                            start,
+                            char_offset,
+                            block_byte_start + sb,
+                        ));
+                    }
+                }
+            }
+        }
+        tokens
+    }
+
+    #[inline(never)]
+    fn emit_search_token<'a>(&self, token: Token<'a>, pos: MatchedPos<'a, '_>, out: &mut Vec<Token<'a>>) {
+        let MatchedPos { block: b, char_idx: x } = pos;
+        if b.has_ascii && token.word.as_bytes().iter().any(|&c| is_skip_connector(c)) {
+            let mut off = 0;
+            for part in token.word.split(['.', '_', '-']) {
+                if part.len() >= 2 && part.bytes().any(|c| c.is_ascii_alphabetic()) {
+                    let s = token.start + char_count(&token.word[..off]);
+                    out.push(tok(part, s, s + char_count(part), token.byte_start + off));
+                }
+                off += part.len() + 1;
+            }
+        }
+
+        let n = token.end - token.start;
+        if n <= 2 {
+            return out.push(token);
+        }
+        let mut push_gram = |i: usize, len: usize| {
+            let gram = b.slice(x + i, x + i + len);
+            let bs = token.byte_start + (gram.as_ptr() as usize - token.word.as_ptr() as usize);
+            out.push(tok(gram, token.start + i, token.start + i + len, bs));
+        };
+        self.dict.for_each_search_subgram(b, x, n, &mut push_gram);
+        out.push(token);
+    }
+
+    /// Cut `sentence` in search mode (also emitting shorter dictionary sub-words).
+    #[inline]
+    pub fn cut_for_search<'a>(&self, sentence: &'a str, hmm: bool) -> Vec<Token<'a>> {
+        let mut out = Vec::with_capacity(output_capacity(sentence));
+        self.cut_each(sentence, hmm, |token, _, matched| {
+            if let Some(pos) = matched
+                && (pos.block.has_ascii || token.end - token.start > 2)
+            {
+                self.emit_search_token(token, pos, &mut out);
+                return;
+            }
+            out.push(token);
+        });
+        out
+    }
+
+    /// Tokenize `sentence` in `Default` or `Search` mode.
+    #[inline]
+    pub fn tokenize<'a>(&self, sentence: &'a str, mode: TokenizeMode, hmm: bool) -> Vec<Token<'a>> {
+        match mode {
+            TokenizeMode::Default => self.cut(sentence, hmm),
+            TokenizeMode::Search => self.cut_for_search(sentence, hmm),
+        }
+    }
+
+    /// Segment and POS-tag `sentence`.
+    pub fn tag<'a>(&'a self, sentence: &'a str, hmm: bool) -> Vec<Tag<'a>> {
+        let mut tags = Vec::with_capacity(output_capacity(sentence));
+        self.cut_each(sentence, hmm, |t, hint, matched| {
+            tags.push(Tag {
+                word: t.word,
+                tag: self.resolve_tag(t.word, hint, matched.is_none()),
+                start: t.start,
+                end: t.end,
+                byte_start: t.byte_start,
+                byte_end: t.byte_end,
+            });
+        });
+        tags
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve_tag<'a>(&'a self, word: &str, hint: TagHint, is_unmatched: bool) -> &'a str {
+        self.dict.resolve_tag(word, hint, is_unmatched, |w| self.guess_tag(w))
+    }
+
+    fn guess_tag(&self, word: &str) -> &'static str {
+        let mut eng = 0usize;
+        let mut digits = 0usize;
+        for &b in word.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                eng += 1;
+                digits += usize::from(b.is_ascii_digit());
+            }
+        }
+        if eng > 0 {
+            return if eng == digits { "m" } else { "eng" };
+        }
+        #[cfg(feature = "default-dict")]
+        if !word.is_ascii() && word.chars().any(unicode::is_cjk) {
+            return posseg::guess_tag(word);
+        }
+        "x"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "default-dict")]
+    use super::TokenizeMode;
+    use super::{BlockBuf, FastBlock, FastSplitter, Jieba};
+    use expect_test::expect;
+    use std::io::BufReader;
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_init_with_default_dict() {
+        let _ = Jieba::new();
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_has_word() {
+        let jieba = Jieba::new();
+        assert!(jieba.has_word("中国"));
+        assert!(jieba.has_word("开源"));
+        assert!(!jieba.has_word("不存在的词"));
+    }
+
+    #[test]
+    fn test_split_matches() {
+        let mut buf = BlockBuf::new();
+        let mut splitter =
+            FastSplitter::<true>::new(" PS: 我觉得开源有一个好处，就是能够敦促自己不断改进 ，避免敞帚自珍");
+        while let Some(state) = splitter.next_block(&mut buf) {
+            let block = match state {
+                FastBlock::Matched(b) => b.text,
+                FastBlock::Unmatched(s) => s,
+            };
+            assert!(!block.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_split_matches_against_unicode_sip() {
+        let mut buf = BlockBuf::new();
+        let mut splitter = FastSplitter::<true>::new("讥䶯䶰䶱䶲䶳䶴䶵𦡦");
+        let mut result = Vec::new();
+        while let Some(state) = splitter.next_block(&mut buf) {
+            result.push(match state {
+                FastBlock::Matched(b) => b.text,
+                FastBlock::Unmatched(s) => s,
+            });
+        }
+        expect![[r#"["讥䶯䶰䶱䶲䶳䶴䶵𦡦"]"#]].assert_eq(&format!("{:?}", result));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_skip_single_char() {
+        let jieba = Jieba::new();
+        let words: Vec<&str> = jieba.cut_all("a！！b").iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["a", "！", "！", "b"]);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_default_crlf_and_whitespace() {
+        let jieba = Jieba::new();
+        let words: Vec<&str> = jieba.cut("x\r\n\ty", false).iter().map(|t| t.word).collect();
+        assert_eq!(words, vec!["x", "\r\n", "\t", "y"]);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all() {
+        let jieba = Jieba::new();
+        let tokens = jieba.cut_all("abc网球拍卖会def");
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["abc", "网", "网球", "网球拍", "球", "球拍", "拍", "拍卖", "拍卖会", "卖", "会", "def"]"#]]
+            .assert_eq(&format!("{:?}", words));
+
+        // The cut_all from the python de-facto implementation is loosely defined,
+        // And the answer "我, 来到, 北京, 清华, 清华大学, 华大, 大学" from the python implementation looks weird since it drops the single character word even though it is part of the DAG candidates.
+        // For example, it includes "华大" but it doesn't include "清" and "学"
+        let tokens = jieba.cut_all("我来到北京清华大学");
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["我", "来", "来到", "到", "北", "北京", "京", "清", "清华", "清华大学", "华", "华大", "大", "大学", "学"]"#]]
+            .assert_eq(&format!("{:?}", words));
+    }
+
+    fn token_tuples<'a>(tokens: Vec<super::Token<'a>>) -> Vec<(&'a str, usize, usize, usize, usize)> {
+        tokens
+            .into_iter()
+            .map(|t| (t.word, t.start, t.end, t.byte_start, t.byte_end))
+            .collect()
+    }
+
+    #[test]
+    fn test_cut_all_empty_dict_and_mixed_ascii_cjk() {
+        let empty = Jieba::empty();
+        assert_eq!(
+            token_tuples(empty.cut_all("中国")),
+            vec![("中", 0, 1, 0, 3), ("国", 1, 2, 3, 6)]
+        );
+        assert_eq!(
+            token_tuples(empty.cut_all("abc中国def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("中", 3, 4, 3, 6),
+                ("国", 4, 5, 6, 9),
+                ("def", 5, 8, 9, 12),
+            ]
+        );
+        assert_eq!(
+            token_tuples(empty.cut_all("abc𦡦中def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("𦡦", 3, 4, 3, 7),
+                ("中", 4, 5, 7, 10),
+                ("def", 5, 8, 10, 13),
+            ]
+        );
+
+        let mut partial = Jieba::empty();
+        partial.add_word("中国", Some(10), None);
+        assert_eq!(token_tuples(partial.cut_all("中国")), vec![("中国", 0, 2, 0, 6)]);
+        assert_eq!(
+            token_tuples(partial.cut_all("我中国啊")),
+            vec![("我", 0, 1, 0, 3), ("中国", 1, 3, 3, 9), ("啊", 3, 4, 9, 12)]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_oov_rare_cjk() {
+        let jieba = Jieba::new();
+        assert_eq!(token_tuples(jieba.cut_all("龘")), vec![("龘", 0, 1, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut_all("我龘你")),
+            vec![("我", 0, 1, 0, 3), ("龘", 1, 2, 3, 6), ("你", 2, 3, 6, 9)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("你好𦡦世界")),
+            vec![
+                ("你", 0, 1, 0, 3),
+                ("你好", 0, 2, 0, 6),
+                ("好", 1, 2, 3, 6),
+                ("𦡦", 2, 3, 6, 10),
+                ("世", 3, 4, 10, 13),
+                ("世界", 3, 5, 10, 16),
+                ("界", 4, 5, 13, 16),
+            ]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("abc我龘𦡦你def")),
+            vec![
+                ("abc", 0, 3, 0, 3),
+                ("我", 3, 4, 3, 6),
+                ("龘", 4, 5, 6, 9),
+                ("𦡦", 5, 6, 9, 13),
+                ("你", 6, 7, 13, 16),
+                ("def", 7, 10, 16, 19),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_no_hmm() {
+        let jieba = Jieba::new();
+        let tokens = jieba.cut("abc网球拍卖会def", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["abc", "网球", "拍卖会", "def"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_no_hmm1() {
+        let jieba = Jieba::new();
+        let tokens = jieba.cut("abc网球拍卖会def！！？\r\n\t", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["abc", "网球", "拍卖会", "def", "！", "！", "？", "\r\n", "\t"]"#]]
+            .assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_with_hmm() {
+        let jieba = Jieba::new();
+        let tokens = jieba.cut("我们中出了一个叛徒", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["我们", "中", "出", "了", "一个", "叛徒"]"#]].assert_eq(&format!("{:?}", words));
+        let tokens = jieba.cut("我们中出了一个叛徒", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["我们", "中出", "了", "一个", "叛徒"]"#]].assert_eq(&format!("{:?}", words));
+        let tokens = jieba.cut("我们中出了一个叛徒", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["我们", "中出", "了", "一个", "叛徒", ""]"#]].assert_eq(&format!("{:?}", words));
+
+        let tokens = jieba.cut("我来到北京清华大学", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["我", "来到", "北京", "清华大学"]"#]].assert_eq(&format!("{:?}", words));
+
+        let tokens = jieba.cut("他来到了网易杭研大厦", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["他", "来到", "了", "网易", "杭研", "大厦"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_weicheng() {
+        static WEICHENG_TXT: &str = include_str!("../../examples/weicheng/src/weicheng.txt");
+        let jieba = Jieba::new();
+        for line in WEICHENG_TXT.split('\n') {
+            let _ = jieba.cut(line, true);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_for_search() {
+        let jieba = Jieba::new();
+        let tokens = jieba.cut_for_search("南京市长江大桥", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["南京", "京市", "南京市", "长江", "大桥", "长江大桥"]"#]].assert_eq(&format!("{:?}", words));
+
+        let tokens = jieba.cut_for_search("小明硕士毕业于中国科学院计算所，后在日本京都大学深造", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+
+        // The python implementation silently filtered "，". but we include it here in the output
+        // to let the library user to decide their own filtering strategy
+        expect![[r#"["小明", "硕士", "毕业", "于", "中国", "科学", "学院", "科学院", "中国科学院", "计算", "计算所", "，", "后", "在", "日本", "京都", "大学", "日本京都大学", "深造"]"#]]
+            .assert_eq(&format!("{:?}", words));
+    }
+
+    /// Search mode offers a compound's parts as well as the whole, and that now
+    /// covers alphanumeric compounds too: keeping `well-known` together in
+    /// `cut` would otherwise cost the recall its parts used to provide.
+    ///
+    /// Parts are only worth offering when they could be searched on their own,
+    /// so a purely numeric fragment of a version number (the `6` of `3.6.3`)
+    /// and a single character are left out.
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_for_search_offers_parts_of_alphanumeric_compounds() {
+        let jieba = Jieba::new();
+        let mut got = Vec::new();
+        for sentence in [
+            "well-known",
+            "state-of-the-art",
+            "www.example.com",
+            "ISU-CNS24093",
+            "E4850B-I",
+            "OPENSSL_1_1_1",
+            "3.6.3",
+            "01.01.00070",
+            "3.14",
+            "50%",
+        ] {
+            let words: Vec<&str> = jieba.cut_for_search(sentence, true).iter().map(|t| t.word).collect();
+            got.push(format!("{} -> {:?}", sentence, words));
+        }
+        expect![[r#"
+            well-known -> ["well", "known", "well-known"]
+            state-of-the-art -> ["state", "of", "the", "art", "state-of-the-art"]
+            www.example.com -> ["www", "example", "com", "www.example.com"]
+            ISU-CNS24093 -> ["ISU", "CNS24093", "ISU-CNS24093"]
+            E4850B-I -> ["E4850B", "E4850B-I"]
+            OPENSSL_1_1_1 -> ["OPENSSL", "OPENSSL_1_1_1"]
+            3.6.3 -> ["3.6.3"]
+            01.01.00070 -> ["01.01.00070"]
+            3.14 -> ["3.14"]
+            50% -> ["50%"]"#]]
+        .assert_eq(&got.join("\n"));
+    }
+
+    /// An offered part must address itself in the original text, so a caller can
+    /// highlight what it matched.
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_for_search_part_offsets() {
+        let jieba = Jieba::new();
+        let sentence = "版本WES-5.4.5发布";
+        let part = jieba
+            .cut_for_search(sentence, true)
+            .into_iter()
+            .find(|t| t.word == "WES")
+            .expect("the leading part is offered");
+        assert_eq!(&sentence[part.byte_start..part.byte_end], "WES");
+        assert_eq!(
+            sentence
+                .chars()
+                .skip(part.start)
+                .take(part.end - part.start)
+                .collect::<String>(),
+            "WES"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_tag() {
+        let jieba = Jieba::new();
+        let tags = jieba.tag(
+            "我是拖拉机学院手扶拖拉机专业的。不用多久，我就会升职加薪，当上CEO，走上人生巅峰。",
+            true,
+        );
+        expect![[r#"
+            [
+                Tag {
+                    word: "我",
+                    tag: "r",
+                    start: 0,
+                    end: 1,
+                    byte_start: 0,
+                    byte_end: 3,
+                },
+                Tag {
+                    word: "是",
+                    tag: "v",
+                    start: 1,
+                    end: 2,
+                    byte_start: 3,
+                    byte_end: 6,
+                },
+                Tag {
+                    word: "拖拉机",
+                    tag: "n",
+                    start: 2,
+                    end: 5,
+                    byte_start: 6,
+                    byte_end: 15,
+                },
+                Tag {
+                    word: "学院",
+                    tag: "n",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Tag {
+                    word: "手扶拖拉机",
+                    tag: "n",
+                    start: 7,
+                    end: 12,
+                    byte_start: 21,
+                    byte_end: 36,
+                },
+                Tag {
+                    word: "专业",
+                    tag: "n",
+                    start: 12,
+                    end: 14,
+                    byte_start: 36,
+                    byte_end: 42,
+                },
+                Tag {
+                    word: "的",
+                    tag: "uj",
+                    start: 14,
+                    end: 15,
+                    byte_start: 42,
+                    byte_end: 45,
+                },
+                Tag {
+                    word: "。",
+                    tag: "x",
+                    start: 15,
+                    end: 16,
+                    byte_start: 45,
+                    byte_end: 48,
+                },
+                Tag {
+                    word: "不用",
+                    tag: "v",
+                    start: 16,
+                    end: 18,
+                    byte_start: 48,
+                    byte_end: 54,
+                },
+                Tag {
+                    word: "多久",
+                    tag: "m",
+                    start: 18,
+                    end: 20,
+                    byte_start: 54,
+                    byte_end: 60,
+                },
+                Tag {
+                    word: "，",
+                    tag: "x",
+                    start: 20,
+                    end: 21,
+                    byte_start: 60,
+                    byte_end: 63,
+                },
+                Tag {
+                    word: "我",
+                    tag: "r",
+                    start: 21,
+                    end: 22,
+                    byte_start: 63,
+                    byte_end: 66,
+                },
+                Tag {
+                    word: "就",
+                    tag: "d",
+                    start: 22,
+                    end: 23,
+                    byte_start: 66,
+                    byte_end: 69,
+                },
+                Tag {
+                    word: "会",
+                    tag: "v",
+                    start: 23,
+                    end: 24,
+                    byte_start: 69,
+                    byte_end: 72,
+                },
+                Tag {
+                    word: "升职",
+                    tag: "v",
+                    start: 24,
+                    end: 26,
+                    byte_start: 72,
+                    byte_end: 78,
+                },
+                Tag {
+                    word: "加薪",
+                    tag: "nr",
+                    start: 26,
+                    end: 28,
+                    byte_start: 78,
+                    byte_end: 84,
+                },
+                Tag {
+                    word: "，",
+                    tag: "x",
+                    start: 28,
+                    end: 29,
+                    byte_start: 84,
+                    byte_end: 87,
+                },
+                Tag {
+                    word: "当上",
+                    tag: "t",
+                    start: 29,
+                    end: 31,
+                    byte_start: 87,
+                    byte_end: 93,
+                },
+                Tag {
+                    word: "CEO",
+                    tag: "eng",
+                    start: 31,
+                    end: 34,
+                    byte_start: 93,
+                    byte_end: 96,
+                },
+                Tag {
+                    word: "，",
+                    tag: "x",
+                    start: 34,
+                    end: 35,
+                    byte_start: 96,
+                    byte_end: 99,
+                },
+                Tag {
+                    word: "走上",
+                    tag: "v",
+                    start: 35,
+                    end: 37,
+                    byte_start: 99,
+                    byte_end: 105,
+                },
+                Tag {
+                    word: "人生",
+                    tag: "n",
+                    start: 37,
+                    end: 39,
+                    byte_start: 105,
+                    byte_end: 111,
+                },
+                Tag {
+                    word: "巅峰",
+                    tag: "n",
+                    start: 39,
+                    end: 41,
+                    byte_start: 111,
+                    byte_end: 117,
+                },
+                Tag {
+                    word: "。",
+                    tag: "x",
+                    start: 41,
+                    end: 42,
+                    byte_start: 117,
+                    byte_end: 120,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tags));
+
+        let tags = jieba.tag("今天纽约的天气真好啊，京华大酒店的张尧经理吃了一只北京烤鸭。", true);
+        expect![[r#"
+            [
+                Tag {
+                    word: "今天",
+                    tag: "t",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Tag {
+                    word: "纽约",
+                    tag: "ns",
+                    start: 2,
+                    end: 4,
+                    byte_start: 6,
+                    byte_end: 12,
+                },
+                Tag {
+                    word: "的",
+                    tag: "uj",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Tag {
+                    word: "天气",
+                    tag: "n",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Tag {
+                    word: "真好",
+                    tag: "d",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+                Tag {
+                    word: "啊",
+                    tag: "zg",
+                    start: 9,
+                    end: 10,
+                    byte_start: 27,
+                    byte_end: 30,
+                },
+                Tag {
+                    word: "，",
+                    tag: "x",
+                    start: 10,
+                    end: 11,
+                    byte_start: 30,
+                    byte_end: 33,
+                },
+                Tag {
+                    word: "京华",
+                    tag: "nz",
+                    start: 11,
+                    end: 13,
+                    byte_start: 33,
+                    byte_end: 39,
+                },
+                Tag {
+                    word: "大酒店",
+                    tag: "n",
+                    start: 13,
+                    end: 16,
+                    byte_start: 39,
+                    byte_end: 48,
+                },
+                Tag {
+                    word: "的",
+                    tag: "uj",
+                    start: 16,
+                    end: 17,
+                    byte_start: 48,
+                    byte_end: 51,
+                },
+                Tag {
+                    word: "张尧",
+                    tag: "nr",
+                    start: 17,
+                    end: 19,
+                    byte_start: 51,
+                    byte_end: 57,
+                },
+                Tag {
+                    word: "经理",
+                    tag: "n",
+                    start: 19,
+                    end: 21,
+                    byte_start: 57,
+                    byte_end: 63,
+                },
+                Tag {
+                    word: "吃",
+                    tag: "v",
+                    start: 21,
+                    end: 22,
+                    byte_start: 63,
+                    byte_end: 66,
+                },
+                Tag {
+                    word: "了",
+                    tag: "ul",
+                    start: 22,
+                    end: 23,
+                    byte_start: 66,
+                    byte_end: 69,
+                },
+                Tag {
+                    word: "一只",
+                    tag: "m",
+                    start: 23,
+                    end: 25,
+                    byte_start: 69,
+                    byte_end: 75,
+                },
+                Tag {
+                    word: "北京烤鸭",
+                    tag: "n",
+                    start: 25,
+                    end: 29,
+                    byte_start: 75,
+                    byte_end: 87,
+                },
+                Tag {
+                    word: "。",
+                    tag: "x",
+                    start: 29,
+                    end: 30,
+                    byte_start: 87,
+                    byte_end: 90,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tags));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_tokenize() {
+        let jieba = Jieba::new();
+        let tokens = jieba.tokenize("南京市长江大桥", TokenizeMode::Default, false);
+        expect![[r#"
+            [
+                Token {
+                    word: "南京市",
+                    start: 0,
+                    end: 3,
+                    byte_start: 0,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "长江大桥",
+                    start: 3,
+                    end: 7,
+                    byte_start: 9,
+                    byte_end: 21,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+
+        let tokens = jieba.tokenize("南京市长江大桥", TokenizeMode::Search, false);
+        expect![[r#"
+            [
+                Token {
+                    word: "南京",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "京市",
+                    start: 1,
+                    end: 3,
+                    byte_start: 3,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "南京市",
+                    start: 0,
+                    end: 3,
+                    byte_start: 0,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "长江",
+                    start: 3,
+                    end: 5,
+                    byte_start: 9,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "大桥",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "长江大桥",
+                    start: 3,
+                    end: 7,
+                    byte_start: 9,
+                    byte_end: 21,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, false);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中",
+                    start: 2,
+                    end: 3,
+                    byte_start: 6,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "出",
+                    start: 3,
+                    end: 4,
+                    byte_start: 9,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "了",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, true);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中出",
+                    start: 2,
+                    end: 4,
+                    byte_start: 6,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "了",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+
+        let tokens = jieba.tokenize("永和服装饰品有限公司", TokenizeMode::Default, true);
+        expect![[r#"
+            [
+                Token {
+                    word: "永和",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "服装",
+                    start: 2,
+                    end: 4,
+                    byte_start: 6,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "饰品",
+                    start: 4,
+                    end: 6,
+                    byte_start: 12,
+                    byte_end: 18,
+                },
+                Token {
+                    word: "有限公司",
+                    start: 6,
+                    end: 10,
+                    byte_start: 18,
+                    byte_end: 30,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_userdict() {
+        let mut jieba = Jieba::new();
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, false);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中",
+                    start: 2,
+                    end: 3,
+                    byte_start: 6,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "出",
+                    start: 3,
+                    end: 4,
+                    byte_start: 9,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "了",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+        let userdict = "中出 10000";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, false);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中出",
+                    start: 2,
+                    end: 4,
+                    byte_start: 6,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "了",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_userdict_hmm() {
+        let mut jieba = Jieba::new();
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, true);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中出",
+                    start: 2,
+                    end: 4,
+                    byte_start: 6,
+                    byte_end: 12,
+                },
+                Token {
+                    word: "了",
+                    start: 4,
+                    end: 5,
+                    byte_start: 12,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+        let userdict = "出了 10000";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        let tokens = jieba.tokenize("我们中出了一个叛徒", TokenizeMode::Default, true);
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中",
+                    start: 2,
+                    end: 3,
+                    byte_start: 6,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "出了",
+                    start: 3,
+                    end: 5,
+                    byte_start: 9,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+        expect![[r#"
+            [
+                Token {
+                    word: "我们",
+                    start: 0,
+                    end: 2,
+                    byte_start: 0,
+                    byte_end: 6,
+                },
+                Token {
+                    word: "中",
+                    start: 2,
+                    end: 3,
+                    byte_start: 6,
+                    byte_end: 9,
+                },
+                Token {
+                    word: "出了",
+                    start: 3,
+                    end: 5,
+                    byte_start: 9,
+                    byte_end: 15,
+                },
+                Token {
+                    word: "一个",
+                    start: 5,
+                    end: 7,
+                    byte_start: 15,
+                    byte_end: 21,
+                },
+                Token {
+                    word: "叛徒",
+                    start: 7,
+                    end: 9,
+                    byte_start: 21,
+                    byte_end: 27,
+                },
+            ]"#]]
+        .assert_eq(&format!("{:#?}", tokens));
+    }
+
+    #[test]
+    fn test_userdict_error() {
+        let mut jieba = Jieba::empty();
+        let userdict = "出了 not_a_int";
+        let ret = jieba.load_dict(&mut BufReader::new(userdict.as_bytes()));
+        assert!(ret.is_err());
+    }
+
+    /// A failed `load_dict` must leave the dictionary completely untouched:
+    /// no entry from the successfully parsed prefix may be applied.
+    #[test]
+    fn test_load_dict_failure_leaves_empty_dict_untouched() {
+        let mut jieba = Jieba::empty();
+        let before = jieba.dict.stats();
+        let ret = jieba.load_dict(&mut BufReader::new("foo 100\nbar bad\n".as_bytes()));
+        assert!(ret.is_err());
+        // The first line parsed fine, but the whole load failed, so nothing
+        // may have been applied.
+        assert!(!jieba.has_word("foo"));
+        assert!(!jieba.has_word("bar"));
+        assert_eq!(jieba.dict.stats(), before);
+        // Segmentation must be identical to a dictionary that was never loaded.
+        assert_eq!(jieba.cut("foo bar", false), Jieba::empty().cut("foo bar", false));
+        // A later `add_word` must not panic and must see consistent totals.
+        jieba.add_word("foo", Some(1), None);
+        assert!(jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (1, 1));
+    }
+
+    /// Same as above, but starting from the default dictionary: the first line
+    /// has a frequency exceeding the default dictionary total, which used to
+    /// underflow the running total in `add_word`.
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_load_dict_failure_leaves_default_dict_untouched() {
+        let mut jieba = Jieba::new();
+        let before = jieba.dict.stats();
+        let userdict = format!("foo {}\nbar bad\n", before.1 * 2);
+        let ret = jieba.load_dict(&mut BufReader::new(userdict.as_bytes()));
+        assert!(ret.is_err());
+        assert!(!jieba.has_word("foo"));
+        assert!(!jieba.has_word("bar"));
+        assert_eq!(jieba.dict.stats(), before);
+        // Must not panic (used to underflow `total` in `add_word`).
+        jieba.add_word("foo", Some(1), None);
+        assert!(jieba.has_word("foo"));
+        assert_eq!(jieba.dict.stats(), (before.0 + 1, before.1 + 1));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_suggest_freq() {
+        // NOTE: Following behaviors are aligned with original Jieba
+
+        let mut jieba = Jieba::new();
+        // These values were calculated by original Jieba
+        assert_eq!(jieba.suggest_freq("中出"), 348);
+        assert_eq!(jieba.suggest_freq("出了"), 1263);
+
+        // Freq in dict.txt was 3, which became 300 after loading user dict
+        let userdict = "中出 300";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        // But it's less than calculated freq 348
+        assert_eq!(jieba.suggest_freq("中出"), 348);
+
+        let userdict = "中出 500";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        // Now it's significant enough
+        assert_eq!(jieba.suggest_freq("中出"), 500)
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_custom_lower_freq() {
+        let mut jieba = Jieba::new();
+
+        jieba.add_word("测试", Some(2445), None);
+        jieba.add_word("测试", Some(10), None);
+        let tokens = jieba.cut("测试", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["测试"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_does_not_change_the_rest_of_the_route() {
+        let mut jieba = Jieba::new();
+        // A frequency of 0 deletes the word, like `del_word` in Python jieba,
+        // which cuts this as with "的" still in the dictionary.
+        jieba.add_word("的", Some(0), None);
+        let tokens = jieba.cut("结婚的和尚未结婚的", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["结婚", "的", "和", "尚未", "结婚", "的"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_zero_freq_word_is_not_a_candidate() {
+        let mut jieba = Jieba::empty();
+        // Even where no other word starts, a word of frequency 0 is not picked.
+        let userdict = "和 50\n和尚 10\n尚未 100\n未 5\n龘龘 0\n";
+        jieba.load_dict(&mut BufReader::new(userdict.as_bytes())).unwrap();
+        let tokens = jieba.cut("和尚未龘龘", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["和", "尚未", "龘", "龘"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_present() {
+        let mut jieba = Jieba::new();
+        // A frequency of 0 deletes the word, so it is no longer in the dictionary.
+        jieba.add_word("南京", Some(0), None);
+        assert!(!jieba.has_word("南京"));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_emitted_by_cut_all() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut_all("南京");
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["南", "京"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_all_deleted_single_char_word() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("我", Some(0), None);
+        assert_eq!(token_tuples(jieba.cut_all("我")), vec![("我", 0, 1, 0, 3)]);
+        assert_eq!(
+            token_tuples(jieba.cut_all("我们")),
+            vec![("我们", 0, 2, 0, 6), ("们", 1, 2, 3, 6)]
+        );
+        assert_eq!(
+            token_tuples(jieba.cut_all("我来了")),
+            vec![("我", 0, 1, 0, 3), ("来", 1, 2, 3, 6), ("了", 2, 3, 6, 9)]
+        );
+
+        let mut jieba2 = Jieba::new();
+        jieba2.add_word("们", Some(0), None);
+        assert_eq!(
+            token_tuples(jieba2.cut_all("我们")),
+            vec![("我", 0, 1, 0, 3), ("我们", 0, 2, 0, 6)]
+        );
+        assert_eq!(token_tuples(jieba2.cut_all("们")), vec![("们", 0, 1, 0, 3)]);
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_is_not_emitted_as_search_subgram() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut_for_search("南京市", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["京市", "南京市"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_behaves_like_an_oov_word_for_hmm() {
+        let mut jieba = Jieba::new();
+        // A deleted word must not suppress the HMM fallback, so it is segmented
+        // exactly like a word that was never in the dictionary.
+        jieba.add_word("小明", Some(0), None);
+        let tokens = jieba.cut("小明", true);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["小明"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_zero_freq_word_cut_without_hmm_is_unchanged() {
+        let mut jieba = Jieba::new();
+        jieba.add_word("南京", Some(0), None);
+        let tokens = jieba.cut("南京", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["南", "京"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_cut_dag_no_hmm_against_string_with_sip() {
+        let mut jieba = Jieba::empty();
+
+        //add fake word into dictionary
+        jieba.add_word("䶴䶵𦡦", Some(1000), None);
+        jieba.add_word("讥䶯䶰䶱䶲䶳", Some(1000), None);
+
+        let tokens = jieba.cut("讥䶯䶰䶱䶲䶳䶴䶵𦡦", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["讥䶯䶰䶱䶲䶳", "䶴䶵𦡦"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    fn test_add_custom_word_with_underscrore() {
+        let mut jieba = Jieba::empty();
+        jieba.add_word("田-女士", Some(42), Some("n"));
+        let tokens = jieba.cut("市民田-女士急匆匆", false);
+        let words: Vec<&str> = tokens.iter().map(|t| t.word).collect();
+        expect![[r#"["市", "民", "田-女士", "急", "匆", "匆"]"#]].assert_eq(&format!("{:?}", words));
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_cut_with_custom_hmm_model() {
+        use crate::hmm::HmmModel;
+
+        // Load the builtin hmm.model at runtime
+        let hmm_data = include_str!("../../jieba-macros/src/hmm.model");
+        let mut reader = BufReader::new(hmm_data.as_bytes());
+        let model = HmmModel::load(&mut reader).unwrap();
+
+        let mut jieba_custom = Jieba::new();
+        jieba_custom.set_hmm_model(model);
+        let jieba_builtin = Jieba::new();
+
+        // Runtime-loaded model should produce the same results as the builtin
+        let sentences = [
+            "我们中出了一个叛徒",
+            "小明硕士毕业于中国科学院计算所后在日本京都大学深造",
+            "他来到了网易杭研大厦",
+            "我来到北京清华大学",
+            "iPhone15和网易杭研大厦一起发布",
+            "网易杭研大厦𠀀测试",
+        ];
+        for sentence in sentences {
+            let builtin_words = jieba_builtin.cut(sentence, true);
+            let custom_words = jieba_custom.cut(sentence, true);
+            assert_eq!(custom_words, builtin_words, "mismatch for: {sentence}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "default-dict")]
+    fn test_static_vs_dynamic_equivalence_edge_cases() {
+        let static_jieba = Jieba::new();
+        let mut dyn_jieba = Jieba::new();
+        // Force copy-on-write to DynamicDict with freq=0 so `total` and `log_total`
+        // remain identical to StaticDict.
+        dyn_jieba.add_word("__dummy_cow_trigger__", Some(0), Some("x"));
+
+        // Short (<= 256 B) and long (> 256 B) texts covering:
+        // - pure CJK, mixed ASCII+CJK (connectors), non-CJK BMP (〇, α, Ａ),
+        //   non-BMP CJK Ext B (𠀀, 𦡦) and emoji (), and depth-3+ fanout > 8.
+        let short_cases = [
+            "中华人民共和国〇αＡ测试，当上CEO，iPhone-15 Pro。",
+            "abc中华人民共和国拖拉机学院def，䶴中华人民共和国拖拉机学院。",
+            "𠀀中华人民共和国𦡦拖拉机学院网易杭研大厦abc123𠀀",
+            "小明硕士毕业于中国科学院计算所，中国人民共和国人民日报社。",
+            "abc123𠀀def456，未登录词测试𠀀尾字",
+            "单字𠀀",
+            // Unknown 1-char prefix of a dictionary word ("A股") must not compete as a fallback.
+            "A股东权益",
+        ];
+        let long_mixed = short_cases.join("；").repeat(4); // > 256 bytes, hits TLS paths
+        let long_pure_cjk = "小明硕士毕业于中国科学院计算所，中华人民共和国拖拉机学院。".repeat(6);
+        // Long repeated-character tie-breaking sensitive to f64 route precision.
+        let long_repeated_yi = "一".repeat(257);
+
+        let all_cases: Vec<&str> = short_cases
+            .iter()
+            .copied()
+            .chain([long_mixed.as_str(), long_pure_cjk.as_str(), long_repeated_yi.as_str()])
+            .collect();
+
+        for text in &all_cases {
+            for hmm in [false, true] {
+                assert_eq!(static_jieba.cut(text, hmm), dyn_jieba.cut(text, hmm), "cut hmm={hmm}");
+                assert_eq!(
+                    static_jieba.cut_for_search(text, hmm),
+                    dyn_jieba.cut_for_search(text, hmm),
+                    "cut_for_search hmm={hmm}"
+                );
+                assert_eq!(static_jieba.tag(text, hmm), dyn_jieba.tag(text, hmm), "tag hmm={hmm}");
+            }
+            assert_eq!(static_jieba.cut_all(text), dyn_jieba.cut_all(text), "cut_all");
+        }
+
+        // Exercise StaticDict lookup edge cases: non-CJK/non-ASCII BMP miss, has_word, suggest_freq, clear.
+        assert!(!static_jieba.has_word("Ω不存在"));
+        assert!(!static_jieba.has_word("𠀀"));
+        assert!(static_jieba.has_word("中华人民共和国"));
+        assert_eq!(static_jieba.suggest_freq("中出"), 348);
+        assert!(static_jieba.suggest_freq("未登录词测试串") >= 1);
+        // Verify inline f64 `log_prob` reconstructs exact integer frequencies for every default dict word.
+        for line in crate::DEFAULT_DICT.lines() {
+            if let Some(w) = line.split_ascii_whitespace().next() {
+                assert_eq!(
+                    static_jieba.get_word_freq(w, 0),
+                    dyn_jieba.get_word_freq(w, 0),
+                    "freq mismatch for {w}"
+                );
+            }
+        }
+        let mut cleared = Jieba::new();
+        cleared.load_default_dict();
+        assert!(cleared.has_word("中国"));
+        cleared.clear();
+        assert!(!cleared.has_word("中国"));
+
+        // Exercise empty-dict HMM fast paths: short stack, long TLS, non-BMP, and >64-char Han run.
+        let empty = Jieba::empty();
+        let long_han_run = "小明硕士毕业于中国科学院计算所".repeat(6); // 90 contiguous Han chars (> STACK_MAX=64)
+        for text in [
+            "我是拖拉机学院手扶拖拉机专业的。",
+            "当上CEO，iPhone-15和网易杭研大厦",
+            "单",
+            "网易杭研大厦𠀀测试",
+            long_mixed.as_str(),
+            long_pure_cjk.as_str(),
+            long_han_run.as_str(),
+        ] {
+            let toks = empty.cut(text, true);
+            let joined: String = toks.iter().map(|t| t.word).collect();
+            assert_eq!(joined, text);
+            let search = empty.cut_for_search(text, true);
+            assert!(!search.is_empty());
+        }
+    }
+}
