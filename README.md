@@ -52,3 +52,8 @@ python3 tests/verify_tfidf.py
 - `jieba-goose` is licensed under the [MIT License](LICENSE) (Copyright (c) 2026 Jon Allen).
 - Dictionary and model data (`data/dict.bin`, `data/posseg_hmm.bin`, `data/idf.bin`) are derived from `jieba` (MIT License, Copyright (c) 2013 Sun Junyi).
 - Sample texts in `zh_text/` are documented in [zh_text/MANIFEST.md](zh_text/MANIFEST.md).
+
+## Vendored References
+
+- `jieba/` - Python `jieba` 0.42.1 (MIT License), vendored in-tree on 2026-12-17 (commit `c0b712e9`).
+- `jieba-rs/` - Rust `jieba-rs` (MIT License), pulled from upstream commit `29fc82bf60d4787cdff292ce7f99c0e46726129f` (2026-12-15) and vendored in-tree on 2026-12-17 (commit `bde07ded`).
