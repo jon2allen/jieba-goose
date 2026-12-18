@@ -1,1 +1,2 @@
-jieba/
+__pycache__/
+*.pyc
