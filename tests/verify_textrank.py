@@ -68,7 +68,7 @@ def parse_sections(out):
 
 
 def goose_keywords(goose_bin, path):
-    cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_textrank.goose'), '--', path]
+    cmd = [goose_bin, 'run', os.path.join(HANZI, 'jieba-goose', 'test_textrank.goose'), '--', path]
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     res = {}
     for name, rows in parse_sections(out).items():
