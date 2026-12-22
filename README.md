@@ -19,9 +19,12 @@ A Goose port of [jieba](https://github.com/fxsjy/jieba) Chinese text segmentatio
 
 ## Quick Usage
 
+From another Goose project, import the `hanzi` package from the `jieba-goose/` subdirectory:
+
 ```goose
 import std;
-import cjk;
+import hanzi from "path/to/jieba-goose/jieba-goose";
+import hanzi.cjk;
 
 fn main() {
     let text = "我来到北京清华大学";
