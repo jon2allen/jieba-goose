@@ -1,0 +1,54 @@
+Novel ways to use hanzi with news articles (brainstorm, 2025-12-18)
+Grounded in: segmentation, POS/HMM tagging, IDF (scripts/gen_idf.py),
+test_search.goose retrieval, zh_text corpus.
+
+1. Story tracking / event coreference across outlets
+   Same event, many articles. Segment every article, cluster by token-set
+   overlap (Jaccard on segmented tokens) to group coverage of the same story
+   without metadata. Pipeline: RSS/news text -> segmentation -> pairwise token
+   overlap -> union-find clustering -> one timeline per story cluster.
+   Doubles as a parity stress test of the goose port vs jieba-rs on real news.
+
+2. Automatic tagging vs publisher tags
+   IDF-weighted keyword extraction (gen_idf.py) per article, compare top-k
+   keywords to the publisher's own tags. Pipeline: IDF table over a month of
+   news -> tf-idf token scores -> top-5 tags -> precision/recall vs human tags.
+
+3. "Who's in the news" entity graph
+   POS tagging (test_posseg.goose, HMM on): nr=person, ns=place, nt=org.
+   Extract entities per article, build a time-evolving co-occurrence graph;
+   track prominence (mention count per week) drift. Pipeline: segment+tag ->
+   filter nr/ns/nt -> weekly mention counts -> graph export -> trend deltas.
+
+4. Neologism / OOV radar
+   Segment a rolling window of articles, count tokens not in the jieba dict
+   (test_ud.goose user-dict machinery), rank new strings by week-over-week
+   growth; alert on threshold crossing. Candidates for dict addition
+   (gen_dict.py).
+
+5. Auto-summary of long reports (gov_report_2025 use case)
+   Score sentences by sum of token IDF (or jieba-rs textrank feature), take
+   top-n in original order -> extractive summary. Compare goose-IDF vs
+   jieba-rs-textrank, side-by-side human eval.
+
+6. Derivative-coverage / plagiarism detector
+   News outlets rewrite each other: high token n-gram shingle overlap between
+   articles from different outlets within 48h = derivative. Robust to light
+   editing vs whole-article Jaccard.
+
+7. Tiny news search engine + latency benchmark
+   test_search.goose exists. Build an inverted index over a news archive with
+   hanzi segmentation + IDF weights, then benchmark query latency goose vs
+   jieba-rs (Rust) - extends rust_test.md from "segment a file" to "query an
+   index".
+
+8. Readability-graded news for learners
+   Score articles by difficulty (hapax ratio, avg word length from
+   segmentation, rare-POS proportion), bucket into HSK-like levels so
+   learners get real news at the right level. Calibrate against zh_text anchors
+   (poems vs gov report as easy/hard). See sibling repo mandarin-learner.
+
+Suggested first experiment: #1 (story clustering) - cheapest to stand up
+(RSS text + segmentation + clustering script, no new hanzi code) and immediately
+exercises the goose port on out-of-corpus news text as a parity check vs
+jieba-rs. #7 is the natural follow-up to continue the benchmark story.
