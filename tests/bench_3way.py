@@ -115,7 +115,7 @@ def main():
 
     try:
         print('Building Goose bench_segment...')
-        subprocess.run([GOOSE, 'build'] + cc_args + [os.path.join(HANZI, 'bench_segment.goose')],
+        subprocess.run([GOOSE, 'build'] + cc_args + [os.path.join(HANZI, 'jieba-goose', 'bench_segment.goose')],
                        cwd=HANZI, check=True, capture_output=True)
         print('Building Rust hanzi_bench (--release)...')
         subprocess.run(['cargo', 'build', '--release', '--example', 'hanzi_bench'],

@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(HANZI, 'jieba'))
 from jieba import posseg  # noqa: E402
 
 def goose_pos(path, hmm):
-    args = ['goose', 'run', os.path.join(HANZI, 'test_posseg.goose'), '--', path]
+    args = ['goose', 'run', os.path.join(HANZI, 'jieba-goose', 'test_posseg.goose'), '--', path]
     if not hmm:
         args.append('nohmm')
     out = subprocess.run(args, capture_output=True, text=True, check=True).stdout

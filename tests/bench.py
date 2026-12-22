@@ -98,11 +98,11 @@ def main():
     built = []
     try:
         if USE_TCC:
-            g_seg = [GOOSE, 'run', os.path.join(HANZI, 'bench_segment.goose'), '--']
-            g_pos = [GOOSE, 'run', os.path.join(HANZI, 'test_posseg.goose'), '--']
+            g_seg = [GOOSE, 'run', os.path.join(HANZI, 'jieba-goose', 'bench_segment.goose'), '--']
+            g_pos = [GOOSE, 'run', os.path.join(HANZI, 'jieba-goose', 'test_posseg.goose'), '--']
         else:
             for t in ['bench_segment', 'test_posseg']:
-                subprocess.run([GOOSE, 'build'] + CC_ARGS + [os.path.join(HANZI, t + '.goose')],
+                subprocess.run([GOOSE, 'build'] + CC_ARGS + [os.path.join(HANZI, 'jieba-goose', t + '.goose')],
                                capture_output=True, cwd=HANZI, check=True)
                 built.append(os.path.join(HANZI, t))
             g_seg = [os.path.join(HANZI, 'bench_segment')]

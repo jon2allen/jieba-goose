@@ -13,7 +13,7 @@ import std;
 import os;
 import json;
 import dictionary;
-import hanzi from "../";
+import hanzi from "../jieba-goose";
 import hanzi.cjk;
 import hanzi.posseg;
 

@@ -55,7 +55,7 @@ def parse_section(block):
     return toks
 
 def goose_tokens(goose_bin, path, dict_bin=None, hmm=False):
-    cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_segment.goose'), '--', path]
+    cmd = [goose_bin, 'run', os.path.join(HANZI, 'jieba-goose', 'test_segment.goose'), '--', path]
     if dict_bin:
         cmd.append(dict_bin)
     elif hmm:
@@ -130,7 +130,7 @@ def main():
             for name, path in all_cases:
                 text = open(path, encoding='utf-8', newline='').read()
                 want = list(jieba.lcut_for_search(text, HMM=hmm))
-                cmd = [goose_bin, 'run', os.path.join(HANZI, 'test_search.goose'), '--', path]
+                cmd = [goose_bin, 'run', os.path.join(HANZI, 'jieba-goose', 'test_search.goose'), '--', path]
                 if hmm:
                     cmd.append('--hmm')
                 out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
@@ -159,7 +159,7 @@ def main():
 
     # user_dict cases: add_word / del_word / suggest_freq parity
     ud_text = '王小明在南京市长江大桥遇见了长江'
-    ud_goose = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose')],
+    ud_goose = subprocess.run(['goose', 'run', os.path.join(HANZI, 'jieba-goose', 'test_ud.goose')],
                                 capture_output=True, text=True, check=True).stdout
     ud_goose_toks = [l[:-1] for l in ud_goose.splitlines() if l.endswith('|')][:8]
     jieba.add_word('王小明', 1000, 'nr')
@@ -174,7 +174,7 @@ def main():
         print('  goose:', ud_goose_toks)
 
     # same user_dict state, HMM=True (covers finalseg Force_Split_Words via del_word)
-    ud_goose_hmm = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose'), '--', '--hmm'],
+    ud_goose_hmm = subprocess.run(['goose', 'run', os.path.join(HANZI, 'jieba-goose', 'test_ud.goose'), '--', '--hmm'],
                                   capture_output=True, text=True, check=True).stdout
     ud_hmm_toks = [l[:-1] for l in ud_goose_hmm.splitlines() if l.endswith('|')][8:]
     ud_want_hmm = list(jieba.lcut(ud_text, HMM=True))
@@ -186,7 +186,7 @@ def main():
         print('  goose:', ud_hmm_toks)
 
     # cut_for_search with the same user_dict state
-    ud_goose_s = subprocess.run(['goose', 'run', os.path.join(HANZI, 'test_ud.goose'), '--', '--search'],
+    ud_goose_s = subprocess.run(['goose', 'run', os.path.join(HANZI, 'jieba-goose', 'test_ud.goose'), '--', '--search'],
                                 capture_output=True, text=True, check=True).stdout
     ud_s_toks = [l[:-1] for l in ud_goose_s.splitlines() if l.endswith('|')]
     ud_want_s = list(jieba.lcut_for_search(ud_text, HMM=False))

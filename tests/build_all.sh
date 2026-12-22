@@ -14,7 +14,7 @@ elif command -v gcc >/dev/null 2>&1; then
 fi
 
 echo "=== Building Goose drivers ($CC_FLAG) ==="
-(cd "$ROOT" && for f in bench_segment.goose test_segment.goose test_posseg.goose test_all.goose test_tfidf.goose; do
+(cd "$ROOT" && for f in jieba-goose/bench_segment.goose jieba-goose/test_segment.goose jieba-goose/test_posseg.goose jieba-goose/test_all.goose jieba-goose/test_tfidf.goose; do
     if [ -f "$f" ]; then
         goose build $CC_FLAG "$f"
     fi
