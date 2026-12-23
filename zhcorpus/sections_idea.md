@@ -1,6 +1,6 @@
 # zhcorpus `sections`: section-aware outline instead of blind sampling
 
-Date: 2025-12-16. Status: design, not implemented. Builds on zhcorpus_idea.md
+Date: 2025-12-16. Status: implemented in zhcorpus.goose (cmd_sections). Builds on zhcorpus_idea.md
 (zhcorpus_idea.md, same dir); current `topic` samples lines blindly, which can give a
 short but critical section zero lines.
 

@@ -30,6 +30,7 @@ fn usage() {
     print("                                               whole-token match by default, --raw = substring");
     print("  zhcorpus analyze <file> [--top N] [--context N] [--json] [--nohmm]");
     print("  zhcorpus topic   <file> [--sample PCT] [--top N] [--json]  (stratified line sample)");
+    print("  zhcorpus sections <file> [--top N] [--json] [--body N]   (heading-aware outline)");
 }
 
 fn parse_i64(s: u8[:]) -> i64 {
@@ -82,7 +83,7 @@ fn positionals(a: u8[:][:], from: i64, out: u8[:][>..]&) {
     while i < a.len {
         let s = a[i];
         if s.len > 0 && s[0] == '-' {
-            if s == "--top" || s == "--context" || s == "--sample" { i += 2; continue; }
+            if s == "--top" || s == "--context" || s == "--sample" || s == "--body" { i += 2; continue; }
             i += 1;
             continue;
         }
@@ -221,7 +222,11 @@ fn join_words(rows: const StrRow[:]) -> u8[>..] {
     return out;
 }
 
-fn emit_analysis(text: u8[:], label: u8[:], top_n: i64, ctx_w: i64, as_json: bool, hmm: bool) {
+// Rows of a POS analysis, shared by `analyze` and `sections`. ctx lo/hi are
+// byte offsets into the analyzed text. (Multiple returns: a struct may not
+// hold several growable fields.)
+fn analyze_rows(text: u8[:], ctx_w: i64, hmm: bool, pool: u8[>..]&, rows: ConceptRow[>..]&,
+                name_rows: StrRow[>..]&, noun_rows: StrRow[>..]&, attr_rows: StrRow[>..]&, ctx_rows: CtxRow[>..]&) -> i64 {
     let toks = posseg::pos_lcut(text, hmm);
     var concepts = dictionary<const u8[:], i64> {};
     var names = dictionary<const u8[:], bool> {};
@@ -240,27 +245,56 @@ fn emit_analysis(text: u8[:], label: u8[:], top_n: i64, ctx_w: i64, as_json: boo
             names.update(t.word, true) { it = true; };
             let lo_t = max(0, i - ctx_w);
             let hi_t = min(toks.len - 1, i + ctx_w);
-            ctx_rows.push(CtxRow { word: t.word, lo: starts[lo_t], hi: starts[hi_t] + toks[hi_t].word.len });
+            let co = pool.len;
+            pool.append(t.word);
+            ctx_rows.push(CtxRow { word: pool[co..], lo: starts[lo_t], hi: starts[hi_t] + toks[hi_t].word.len });
         }
         else if is_noun_flag(t.flag) { nouns.update(t.word, true) { it = true; }; }
         else if is_attr_flag(t.flag) { attrs.update(t.word, true) { it = true; }; }
         i += 1;
     }
 
+    concepts.each() { w, n =>
+        let o = pool.len;
+        pool.append(w);
+        rows.push(ConceptRow { word: pool[o..], count: n });
+    };
+    names.each() { w, _ =>
+        let o = pool.len;
+        pool.append(w);
+        name_rows.push(StrRow { s: pool[o..] });
+    };
+    nouns.each() { w, _ =>
+        let o = pool.len;
+        pool.append(w);
+        noun_rows.push(StrRow { s: pool[o..] });
+    };
+    attrs.each() { w, _ =>
+        let o = pool.len;
+        pool.append(w);
+        attr_rows.push(StrRow { s: pool[o..] });
+    };
+    return toks.len;
+}
+
+fn emit_analysis(text: u8[:], label: u8[:], top_n: i64, ctx_w: i64, as_json: bool, hmm: bool) {
+    var pool: u8[>..] = [];
     var rows: ConceptRow[>..] = [];
-    concepts.each() { w, n => rows.push(ConceptRow { word: w, count: n }); };
-    sort(rows) { a, b => a.count > b.count || (a.count == b.count && compare(a.word, b.word) < 0) };
-
-    let name_rows = sorted_keys(names);
-    let noun_rows = sorted_keys(nouns);
-    let attr_rows = sorted_keys(attrs);
-
+    var name_rows: StrRow[>..] = [];
+    var noun_rows: StrRow[>..] = [];
+    var attr_rows: StrRow[>..] = [];
+    var ctx_rows: CtxRow[>..] = [];
+    let toks = analyze_rows(text, ctx_w, hmm, pool, rows, name_rows, noun_rows, attr_rows, ctx_rows);
+    sort(rows[..]) { a, b => a.count > b.count || (a.count == b.count && compare(a.word, b.word) < 0) };
+    sort(name_rows[..]) { a, b => compare(a.s, b.s) < 0 };
+    sort(noun_rows[..]) { a, b => compare(a.s, b.s) < 0 };
+    sort(attr_rows[..]) { a, b => compare(a.s, b.s) < 0 };
     if as_json {
         var out: u8[>..] = [];
         out.append("{");
         json::format_key(out, "file"); json::format_string(out, label);
         out.append(", ");
-        json::format_key(out, "tokens"); json::format_int(out, toks.len);
+        json::format_key(out, "tokens"); json::format_int(out, toks);
         out.append(", ");
         json::format_key(out, "top_concepts"); out.append("{");
         var k = 0;
@@ -310,7 +344,7 @@ fn emit_analysis(text: u8[:], label: u8[:], top_n: i64, ctx_w: i64, as_json: boo
     }
 
     print("== analyze ", label, " ==");
-    print("tokens: ", toks.len, "  distinct concept words: ", rows.len);
+    print("tokens: ", toks, "  distinct concept words: ", rows.len);
     print("");
     print("top concepts (count  word):");
     var k = 0;
@@ -402,6 +436,422 @@ fn cmd_topic(a: u8[:][:]) {
     emit_analysis(sample[..], label[..], flag_int(a, "--top", 15), 5, has_flag(a, "--json"), true);
 }
 
+// ------------------------------------------------------------ sections ---
+
+struct section { level: i64, title: const u8[:], line_lo: i64, line_hi: i64 }
+
+fn is_blank_line(line: u8[:]) -> bool {
+    var i = 0;
+    while i < line.len {
+        let cp, n = decode_utf8(line[i..]);
+        if !cjk::is_py_ws(cp) { return false; }
+        i += n;
+    }
+    return true;
+}
+
+// Trim ASCII space, CR and U+3000 from both ends.
+fn trim_line(line: u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = line.len;
+    while a < b {
+        let cp, n = decode_utf8(line[a..]);
+        if cp == ' ' || cp == '\r' || cp == 0x3000 { a += n; } else { break; }
+    }
+    while b > a {
+        // find start of last codepoint
+        var j = b - 1;
+        while j > a && (line[j] & 0xC0) == 0x80 { j -= 1; }
+        let cp, n = decode_utf8(line[j..]);
+        if cp == ' ' || cp == '\r' || cp == 0x3000 { b = j; } else { break; }
+    }
+    return line[a..b];
+}
+
+fn contains_cp(s: u8[:], cps: u8[:]) -> bool {
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        var k = 0;
+        while k < cps.len {
+            let cp2, n2 = decode_utf8(cps[k..]);
+            if cp == cp2 { return true; }
+            k += n2;
+        }
+        i += n;
+    }
+    return false;
+}
+
+// CJK list numerals only (一..十), not any CJK char.
+fn is_cn_numeral_cp(cp: i64) -> bool {
+    cp == 0x4E00 || cp == 0x4E8C || cp == 0x4E09 || cp == 0x56DB || cp == 0x4E94 ||
+    cp == 0x516D || cp == 0x4E03 || cp == 0x516B || cp == 0x4E5D || cp == 0x5341
+}
+
+fn starts_with_str(s: u8[:], p: u8[:]) -> bool { starts_with(s, p) }
+
+// Strong heading patterns. Returns level, title, ok.
+fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
+    let t = trim_line(line);
+    if t.len == 0 { return 0, t[0..0], false; }
+    // wrapped titles: === X === or = X =
+    if t.len >= 6 && starts_with(t, "===") && t[t.len - 3..] == "===" {
+        return 1, trim_line(t[3..t.len - 3]), true;
+    }
+    if t.len >= 3 && t[0] == '=' && t[t.len - 1] == '=' {
+        return 1, trim_line(t[1..t.len - 1]), true;
+    }
+    // markdown headers
+    if t[0] == '#' {
+        var n = 0;
+        while n < t.len && t[n] == '#' { n += 1; }
+        if n < t.len && t[n] == ' ' {
+            return min(n, 6), trim_line(t[n..]), true;
+        }
+    }
+    // CJK chapter markers: 第X章/节/回/幕/卷/部 -- marker char within the
+    // first few codepoints, so prose starting with 第... is not a heading
+    if starts_with_str(t, "第") {
+        var j = 3;
+        var hit = false;
+        while j < t.len && !hit {
+            let cp, n = decode_utf8(t[j..]);
+            if cp == 0x7AE0 || cp == 0x8282 || cp == 0x56DE || cp == 0x5E55 ||
+               cp == 0x5377 || cp == 0x90E8 || cp == 0x7DE8 { hit = true; }
+            j += n;
+            if j > 15 { break; }
+        }
+        if hit { return 1, t, true; }
+    }
+    // CJK list markers: 一、X ... 十、X, （一）X -- the 、 must appear early,
+    // so ordinary paragraphs containing 、 are not mistaken for headings
+    if t.len > 3 {
+        let cp0, _n0 = decode_utf8(t);
+        if is_cn_numeral_cp(cp0) || cp0 == 0xFF08 {
+            var j = _n0;
+            var hits = 0;
+            while j < t.len && hits == 0 {
+                let cp, n = decode_utf8(t[j..]);
+                if cp == 0x3001 { hits = 1; }
+                j += n;
+                if j > 12 { break; }
+            }
+            if hits == 1 { return 2, t, true; }
+        }
+    }
+    // arabic list: 1. X / 1、X
+    if t[0] >= '0' && t[0] <= '9' {
+        var j = 1;
+        while j < t.len && t[j] >= '0' && t[j] <= '9' { j += 1; }
+        if j < t.len && (t[j] == '.' || contains_cp(t[j..], "、")) {
+            return 2, t, true;
+        }
+    }
+    // western: Chapter N / PART X / roman numerals
+    if starts_with_str(t, "Chapter ") || starts_with_str(t, "PART ") { return 1, t, true; }
+    if t.len >= 2 && (t[0] == 'I' || t[0] == 'V' || t[0] == 'X') {
+        var j = 0;
+        while j < t.len && (t[j] == 'I' || t[j] == 'V' || t[j] == 'X') { j += 1; }
+        if j == t.len || (j < t.len && (t[j] == '.' || t[j] == ' ')) { return 1, t, true; }
+    }
+    // transcript timestamps: [00:12:33]
+    if t[0] == '[' && contains_cp(t, ":]") { return 2, t, true; }
+    return 0, t[0..0], false;
+}
+
+// Weak title-line heuristic: short, no terminal sentence punctuation, not a
+// discourse marker, blank line adjacent, mostly content words after POS.
+fn detect_weak(line: u8[:], prev_blank: bool, next_blank: bool) -> bool {
+    let t = trim_line(line);
+    if t.len == 0 { return false; }
+    if !(prev_blank || next_blank) { return false; }
+    if cjk::codepoints(t) > 40 { return false; }
+    var last_cp = 0;
+    var i = 0;
+    while i < t.len { let cp, n = decode_utf8(t[i..]); last_cp = cp; i += n; }
+    if last_cp == 0x3002 || last_cp == '!' as i64 || last_cp == '?' as i64 ||
+       last_cp == 0xFF01 || last_cp == 0xFF1F || last_cp == 0x2026 { return false; }
+    if starts_with_str(t, "但是") || starts_with_str(t, "因此") ||
+       starts_with_str(t, "另外") || starts_with_str(t, "而且") { return false; }
+    let toks = posseg::pos_lcut(t, true);
+    if toks.len == 0 { return false; }
+    var content = 0;
+    var k = 0;
+    while k < toks.len {
+        if is_concept_flag(toks[k].flag) || is_name_flag(toks[k].flag) { content += 1; }
+        k += 1;
+    }
+    return content * 2 >= toks.len;
+}
+
+// Normalize for fuzzy TOC/body matching: drop spaces and U+3000.
+fn norm_title(s: u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    var i = 0;
+    while i < s.len {
+        let cp, n = decode_utf8(s[i..]);
+        if cp != ' ' as i64 && cp != 0x3000 && cp != '\r' as i64 { push_utf8(out, cp); }
+        i += n;
+    }
+    return out;
+}
+
+fn cmd_sections(a: u8[:][:]) {
+    var pos: u8[:][>..] = [];
+    positionals(a, 2, pos);
+    if pos.len < 1 { print("usage: zhcorpus sections <file> [--top N] [--json] [--body N]"); return; }
+    let top_n = flag_int(a, "--top", 5);
+    let as_json = has_flag(a, "--json");
+    let body_n = flag_int(a, "--body", -1);
+    var buf: u8[>..] = [];
+    read_or_die(pos[0], buf);
+    let lines = split(buf[..], '\n');
+    let total = lines.len;
+    if total == 0 { print("empty file"); return; }
+
+    // classify lines
+    var lvl: i64[>..] = [];
+    var title: const u8[:][>..] = [];
+    var strong: bool[>..] = [];
+    var i = 0;
+    while i < total {
+        let lv, ti, ok = detect_strong(lines[i]);
+        lvl.push(lv); title.push(ti); strong.push(ok);
+        i += 1;
+    }
+    // weak heuristic where no strong pattern hit
+    var weak: bool[>..] = [];
+    i = 0;
+    while i < total {
+        var pb = i == 0 || is_blank_line(lines[i - 1]);
+        var nb = i == total - 1 || is_blank_line(lines[i + 1]);
+        weak.push(!strong[i] && detect_weak(lines[i], pb, nb));
+        i += 1;
+    }
+
+    // TOC cluster: >= 5 heading-like lines within the first ~5% of the file
+    // (a real TOC has many entries; 1-2 chapter starts near the top do not).
+    let head5 = min(total, max(5, total / 20));
+    var toc_count = 0;
+    i = 0;
+    while i < head5 {
+        if strong[i] || weak[i] { toc_count += 1; }
+        i += 1;
+    }
+    let has_toc = toc_count >= 5;
+
+    // pick heading lines by the fallback ladder: strong patterns, then the
+    // weak heuristic (needs >= 3 hits), then TOC matching, then chunks
+    var heads: i64[>..] = [];       // line indices of section headings
+    var strong_n = 0;
+    var weak_n = 0;
+    i = 0;
+    while i < total {
+        if strong[i] { strong_n += 1; } else if weak[i] { weak_n += 1; }
+        i += 1;
+    }
+    var detector = "pattern";
+    if strong_n > 0 {
+        i = 0;
+        while i < total {
+            if strong[i] { heads.push(i); }
+            i += 1;
+        }
+    } else if weak_n >= 3 {
+        detector = "heuristic";
+        i = 0;
+        while i < total {
+            if weak[i] { heads.push(i); }
+            i += 1;
+        }
+    }
+    if heads.len == 0 && has_toc {
+        // locate TOC entries in the body by normalized substring
+        detector = "toc";
+        i = head5;
+        while i < total {
+            if strong[i] || weak[i] {
+                heads.push(i);
+            } else {
+                let nt = norm_title(trim_line(lines[i]));
+                if nt.len > 0 {
+                    var e = 0;
+                    while e < head5 {
+                        if (strong[e] || weak[e]) {
+                            let et = norm_title(title[e]);
+                            if et.len > 0 && find(nt[..], et[..]) >= 0 { heads.push(i); break; }
+                        }
+                        e += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    if heads.len == 0 {
+        detector = "chunk";
+        i = 0;
+        while i < total { heads.push(i); i += 50; }
+    }
+
+    // build sections: preamble (开头) before the first heading
+    var secs: section[>..] = [];
+    if heads.len > 0 && heads[0] > 0 {
+        secs.push(section { level: 0, title: "开头", line_lo: 0, line_hi: heads[0] - 1 });
+    }
+    i = 0;
+    while i < heads.len {
+        let h = heads[i];
+        var lv = lvl[h];
+        var ti = title[h];
+        if !strong[h] || detector == "chunk" { lv = if detector == "chunk" { 1 } else { 2 }; ti = trim_line(lines[h]); }
+        let hi = if i + 1 < heads.len { heads[i + 1] - 1 } else { total - 1 };
+        secs.push(section { level: lv, title: ti, line_lo: h, line_hi: hi });
+        i += 1;
+    }
+
+    // per-section analysis (parallel arrays; slices into let-bound growables
+    // stay valid for the rest of the call)
+    var out_level: i64[>..] = [];
+    var out_title: const u8[:][>..] = [];
+    var out_lines: i64[>..] = [];
+    var out_toks: i64[>..] = [];
+    // persistent arenas for the whole call; per-section ranges into them
+    var pool: u8[>..] = [];
+    var all_concepts: ConceptRow[>..] = [];
+    var all_names: StrRow[>..] = [];
+    var snouns: StrRow[>..] = [];
+    var sattrs: StrRow[>..] = [];
+    var sctx: CtxRow[>..] = [];
+    var out_clo: i64[>..] = [];
+    var out_chi: i64[>..] = [];
+    var out_nlo: i64[>..] = [];
+    var out_nhi: i64[>..] = [];
+    i = 0;
+    while i < secs.len {
+        let sc = secs[i];
+        // body text of the section (lines line_lo..=line_hi)
+        var lo_b = 0;
+        var k = 0;
+        while k < sc.line_lo { lo_b += lines[k].len + 1; k += 1; }
+        var hi_b = buf.len;
+        if sc.line_hi + 1 < total {
+            hi_b = lo_b;
+            k = sc.line_lo;
+            while k <= sc.line_hi { hi_b += lines[k].len + 1; k += 1; }
+            hi_b -= 1;
+        }
+        var body: u8[>..] = [];
+        body.append(buf[lo_b..hi_b]);
+        var nlines = sc.line_hi - sc.line_lo + 1;
+        // cap ~3000 tokens: stratified line sample within the section
+        var ntok = cjk::lcut(body[..], true).len;
+        if ntok > 3000 {
+            var keep: u8[>..] = [];
+            let step = max(1, nlines / 150);
+            k = 0;
+            while k < nlines && keep.len < 20000 {
+                keep.append(lines[sc.line_lo + k]);
+                keep.append("\n");
+                k += step;
+            }
+            body.clear();
+            body.append(keep[..]);
+        }
+        let clo = all_concepts.len;
+        let nlo = all_names.len;
+        let ctoks = analyze_rows(body[..], 5, true, pool, all_concepts, all_names, snouns, sattrs, sctx);
+        sort(all_concepts[clo..]) { a, b => a.count > b.count || (a.count == b.count && compare(a.word, b.word) < 0) };
+        sort(all_names[nlo..]) { a, b => compare(a.s, b.s) < 0 };
+        out_level.push(sc.level);
+        out_title.push(sc.title);
+        out_lines.push(nlines);
+        out_toks.push(ctoks);
+        out_clo.push(clo);
+        out_chi.push(all_concepts.len);
+        out_nlo.push(nlo);
+        out_nhi.push(all_names.len);
+        i += 1;
+    }
+
+    if as_json {
+        var out: u8[>..] = [];
+        out.append("{\"file\":");
+        json::format_string(out, pos[0]);
+        out.append(", \"headings\":");
+        json::format_int(out, secs.len);
+        out.append(", \"detector\":");
+        json::format_string(out, detector);
+        out.append(", \"sections\":[");
+        i = 0;
+        while i < out_level.len {
+            if i > 0 { out.append(","); }
+            out.append("{");
+            json::format_key(out, "heading"); json::format_string(out, out_title[i]);
+            out.append(", ");
+            json::format_key(out, "level"); json::format_int(out, out_level[i]);
+            out.append(", ");
+            json::format_key(out, "lines"); json::format_int(out, out_lines[i]);
+            out.append(", ");
+            json::format_key(out, "tokens"); json::format_int(out, out_toks[i]);
+            out.append(", ");
+            json::format_key(out, "top_concepts"); out.append("[");
+            let n_top = min(top_n, out_chi[i] - out_clo[i]);
+            var k = 0;
+            while k < n_top {
+                if k > 0 { out.append(","); }
+                json::format_string(out, all_concepts[out_clo[i] + k].word);
+                k += 1;
+            }
+            out.append("], ");
+            json::format_key(out, "entities"); out.append("[");
+            emit_json_str_array(out, all_names[out_nlo[i]..out_nhi[i]]);
+            out.append("]}");
+            i += 1;
+        }
+        out.append("]}");
+        print(out);
+    } else {
+        print("== sections ", pos[0], " ==  headings: ", secs.len, " (detector: ", detector, ")");
+        print("LVL  LINES   TOKENS  HEADING | top concepts | entities");
+        i = 0;
+        while i < out_level.len {
+            var lb: u8[>..] = [];
+            format_int(lb, out_level[i], 10, 3, ' ');
+            lb.append("  ");
+            format_int(lb, out_lines[i], 10, 5, ' ');
+            lb.append("  ");
+            format_int(lb, out_toks[i], 10, 7, ' ');
+            lb.append("  ");
+            if detector == "chunk" {
+                format(lb, "chunk ", i + 1, " ", out_title[i], " | ");
+            } else {
+                format(lb, out_title[i], " | ");
+            }
+            let n_top = min(top_n, out_chi[i] - out_clo[i]);
+            var k = 0;
+            while k < n_top {
+                if k > 0 { lb.append(", "); }
+                lb.append(all_concepts[out_clo[i] + k].word);
+                k += 1;
+            }
+            lb.append(" | ");
+            lb.append(join_words(all_names[out_nlo[i]..out_nhi[i]]));
+            print(lb);
+            i += 1;
+        }
+        if body_n >= 0 && body_n < out_level.len {
+            let sc = secs[body_n];
+            var lo_b = 0;
+            var k = 0;
+            while k < sc.line_lo { lo_b += lines[k].len + 1; k += 1; }
+            print("--- section ", body_n, " body ---");
+            print(buf[lo_b..]);
+        }
+    }
+}
+
 fn main() {
     let a = args();
     if a.len < 2 { usage(); return; }
@@ -411,5 +861,6 @@ fn main() {
     else if cmd == "grep" { cmd_grep(a[..]); }
     else if cmd == "analyze" { cmd_analyze(a[..]); }
     else if cmd == "topic" { cmd_topic(a[..]); }
+    else if cmd == "sections" { cmd_sections(a[..]); }
     else { print("unknown command: ", cmd); usage(); }
 }
