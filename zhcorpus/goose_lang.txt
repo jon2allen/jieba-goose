@@ -1,0 +1,90 @@
+GOOSE LANGUAGE - quickstart for LLMs (2025-12-18)
+Goal: enough to read/write Goose programs in hanzi/zhcorpus productively.
+
+RUN / BUILD
+  goose run foo.goose            # compile+run in-process (tcc, fast)
+  goose build --cc clang foo.goose   # native binary beside source
+  goose toolchain                # which C compiler a build uses
+  Errors print as file:line with a caret; warnings are non-fatal.
+
+IMPORTS
+  import std; import os; import json; import dictionary;   # stdlib modules
+  import cjk;                              # sibling module: file cjk.goose, call cjk::fn
+  import hanzi from "../"; import hanzi.cjk;   # package: dir "../" has entry hanzi.goose,
+                                               # then its modules as hanzi.cjk etc.
+  Import resolves: root file's dir -> declared packages -> stdlib dir.
+  Stdlib names in global namespace: std, dictionary, os, vec, math, ...
+  Namespaced: json::, binary::, exception::, os is global, etc.
+
+TYPES
+  u8[:] slice, const u8[:] read-only slice; u8[>..] growable array (append/push)
+  i64/u64/f64/bool; arrays T[N]; struct { f: T, ... }; optionals T? (null or value)
+  references T& (auto-deref on read)
+  string literals are u8[:] (const ok); compare slices with == / !=, order with compare(a,b)
+  slicing: s[a..b], s[..b], s[a..]; len via .len
+
+FUNCTIONS
+  fn f(x: i64) -> i64 { return x + 1; }        // multi-return: return a, b;
+  fn f(x: u8[:]) -> u8[:], bool { ... }          // last value often an ok flag
+  generics: fn min<T>(a: T, b: T) -> T;  dictionary<const u8[:], i64>
+  closures capture outer locals: dict.update(k, 0) { it += 1; rows.push(it); }
+  coro fn g(...) yield T { ... }  resumed with: let v, more = resume(it); guard more else { break; }
+
+CONTROL FLOW
+  if/else if/else, while, for x in xs, for i in 0..n, loop { ... break; }
+  guard cond else { ... }        // else must handle the failure; after it, value narrowed
+  match x { A a => ..., B => ... }
+  return / break / continue;  `return e? from f;` propagates errors (see ERRORS)
+  assert(cond) aborts; exit(1) quits
+
+COMMON STDLIB (import std unless noted)
+  print(a, b, ...)  format(out, ...)  format_int(out, v, 10, width, padc)  str(a, b, ...)
+  read_file(path, buf) -> bool (os)   write_file(path, data)  list_dir(path, out)  args() -> u8[:][>..] (os)
+  split(s, '\n')  find(haystack, sub) -> i64 (-1 if absent)  starts_with(s, p)
+  compare(a, b)  to_lower(s)  each_utf8(s) { cp => }  push_utf8(out, cp)
+  sort(xs) { a, b => a-before-b }   min/max  copy_from(dst, src)
+  dictionary<K,V>: .update(k, v0){...} .get(k) -> V? .each(){k,v=>} .insert .contains  (keys: use const u8[:] for literals)
+  json::format_string(out, s)  json::format_key(out, k)  json::format_int(out, v)  json::parse(...)
+
+ERRORS - two models, no Go-style error returns
+  1) flags/optionals (normal stdlib I/O): read_file -> bool; guard read_file(p,b) else { ... }
+     optionals: let v = d.get(k); guard v else { ... } / if v == null { ... }
+  2) long-distance: error = LAST return value; return val, err from fn; propagate with return e? from f?
+  3) exceptions (opt-in): import exception;  exception::try<E>(body) { err => ... };  throw(value)
+     inside any depth below try. E explicit at try site. Built on `return ... from`.
+
+LOOK THINGS UP
+  Local tree (if present, e.g. ../goose):
+  docs/goose_spec.md      - full language spec (sections: §7.9 errors, §9.5 const slices, §11 imports)
+  docs/stdlib.md          - every stdlib module + signatures (exception, dictionary, json, os, ...)
+  docs/packages.md        - goose run/build, packages, import resolution
+  docs/tutorial.md, docs/reference.md
+  samples/01_tour.goose … samples/15_word_freq.goose (dictionary+sort pattern), 18_json.goose
+  hanzi/*.goose           - real examples: cjk.goose (module API: cjk::lcut, cjk::each_segment, cjk::segments coro),
+                            posseg.goose (posseg::pos_lcut -> tokens with .word/.flag), test_*.goose (CLI arg patterns)
+  goose toolchain / goose --help / goose build --dry-run
+
+  Without the local goose tree (external sources):
+  - compiler: prebuilt binaries at https://github.com/aardappel/goose/releases
+    (unpack, add to PATH; build cache in ~/.goose, override with GOOSE_HOME)
+    or build from source: git clone https://github.com/aardappel/goose
+    cmake -B build -DGOOSE_BUILTIN_LIBS=all && cmake --build build
+  - docs site: https://aardappel.github.io/goose/  (spec, tutorial, stdlib reference, samples)
+  - source: https://github.com/aardappel/goose  (docs/goose_spec.md, docs/stdlib.md, samples/, stdlib/)
+  - stdlib lookup at runtime: --stdlib <dir> flag or GOOSE_STDLIB env var
+
+GOTCHAS (hit these in zhcorpus)
+  - const vs mutable slices: storing a const u8[:] into a u8[:] slot is an error - declare const
+  - growable arrays aren't implicitly copied into params - pass xs[..] to a const T[:] param
+  - `if` is a statement, not an expression - use if/else statements, not `let x = if ...`
+  - update-block param is a reference (it += 1 works); closures capture outer vars
+  - trailing boolean flag must not require a value (check exact match before "next arg is value")
+  - §5.1 shrink checking (compile-time, includes the #536/#583 fix): you cannot clear()/pop()
+    a growable while any slice into it is still live - even one stored in another array.
+    Errors look like "cannot clear X while Y is in scope". Fix by using one persistent arena
+    (append, never clear while views are live) and storing (start,end) ranges, not slices of
+    per-loop scratch arrays; or rebind via a fresh variable instead of clearing.
+    Structs may hold at most one growable field, and it must be last - use out-params
+    (T[>..]&) or multiple return values instead of returning several growables.
+  - borrow roots (§9.2): don't store a slice of a local/temporary into something that outlives
+    the statement; don't rebind a variable to a slice rooted elsewhere. Copy into a pool you own.
