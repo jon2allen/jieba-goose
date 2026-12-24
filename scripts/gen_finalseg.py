@@ -14,7 +14,7 @@
 #   prevmask: u8[4] bitmask of allowed predecessor states per state
 #   (jieba PrevStatus: B<-E,S; E<-B,M; M<-M,B; S<-S,E), stored at offset 12.
 
-import os, struct, sys
+import argparse, os, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HANZI = os.path.dirname(HERE)
@@ -27,7 +27,10 @@ PREV = {'B': 'ES', 'E': 'BM', 'M': 'MB', 'S': 'SE'}
 
 
 def main():
-    out = os.path.join(HANZI, 'data', 'finalseg_hmm.bin')
+    ap = argparse.ArgumentParser()
+    ap.add_argument('-o', '--out', default=os.path.join(HANZI, 'jieba-goose', 'data', 'finalseg_hmm.bin'))
+    args = ap.parse_args()
+    out = args.out
     n = len(STATES)
     prevmask = [sum(1 << SID[c] for c in PREV[s]) for s in STATES]
 

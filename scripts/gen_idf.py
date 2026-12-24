@@ -18,7 +18,7 @@ import argparse, struct
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--idf', default='jieba/jieba/analyse/idf.txt')
-    ap.add_argument('-o', '--out', default='data/idf.bin')
+    ap.add_argument('-o', '--out', default='jieba-goose/data/idf.bin')
     args = ap.parse_args()
 
     idf_freq = {}

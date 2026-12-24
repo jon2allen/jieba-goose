@@ -15,7 +15,7 @@
 # State IDs are the rank in Python's sorted((bmes, tag)) order, so integer
 # tie-breaking with ">" matches Python's max((score, state_tuple)).
 
-import math, os, struct, sys
+import argparse, math, os, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HANZI = os.path.dirname(HERE)
@@ -25,7 +25,10 @@ from jieba.posseg import prob_start, prob_trans, char_state_tab, prob_emit  # no
 BMES = {'B': 0, 'E': 1, 'M': 2, 'S': 3}
 
 def main():
-    out = os.path.join(HANZI, 'data/posseg_hmm.bin')
+    ap = argparse.ArgumentParser()
+    ap.add_argument('-o', '--out', default=os.path.join(HANZI, 'jieba-goose', 'data', 'posseg_hmm.bin'))
+    args = ap.parse_args()
+    out = args.out
     states = sorted(prob_start.P.keys())          # Python (bmes, tag) tuple order
     n = len(states)
     sid = {s: i for i, s in enumerate(states)}

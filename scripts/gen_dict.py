@@ -19,7 +19,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dict', default='jieba/jieba/dict.txt')
     ap.add_argument('--big', action='store_true', help='use extra_dict/dict.txt.big')
-    ap.add_argument('-o', '--out', default='data/dict.bin')
+    ap.add_argument('-o', '--out', default='jieba-goose/data/dict.bin')
     args = ap.parse_args()
     if args.big:
         args.dict = 'jieba/extra_dict/dict.txt.big'

@@ -30,13 +30,16 @@ zhcorpus:
 rust:
 	cd jieba-rs && cargo build --release --example hanzi_bench
 
-data: jieba-goose/data/dict.bin jieba-goose/data/posseg_hmm.bin jieba-goose/data/idf.bin
+data: jieba-goose/data/dict.bin jieba-goose/data/posseg_hmm.bin jieba-goose/data/finalseg_hmm.bin jieba-goose/data/idf.bin
 
 jieba-goose/data/dict.bin: scripts/gen_dict.py jieba/jieba/dict.txt
 	python3 scripts/gen_dict.py -o jieba-goose/data/dict.bin
 
 jieba-goose/data/posseg_hmm.bin: scripts/gen_posseg.py
 	python3 scripts/gen_posseg.py -o jieba-goose/data/posseg_hmm.bin
+
+jieba-goose/data/finalseg_hmm.bin: scripts/gen_finalseg.py
+	python3 scripts/gen_finalseg.py -o jieba-goose/data/finalseg_hmm.bin
 
 jieba-goose/data/idf.bin: scripts/gen_idf.py jieba/jieba/analyse/idf.txt
 	python3 scripts/gen_idf.py -o jieba-goose/data/idf.bin
