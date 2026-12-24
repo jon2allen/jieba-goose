@@ -505,12 +505,32 @@ fn is_all_eq(s: u8[:]) -> bool {
     return true;
 }
 
+// Last code point of t, 0 when empty.
+fn last_codepoint(t: u8[:]) -> i64 {
+    var last_cp: i64 = 0;
+    each_utf8(t) { cp => last_cp = cp; };
+    return last_cp;
+}
+
+fn ends_with_period_or_ellipsis(t: u8[:]) -> bool {
+    let cp = last_codepoint(t);
+    return cp == 0x3002 || cp == 0x2026;
+}
+
 fn ends_with_sent_punct(t: u8[:]) -> bool {
-    var last_cp = 0;
-    var i = 0;
-    while i < t.len { let cp, n = decode_utf8(t[i..]); last_cp = cp; i += n; }
-    return last_cp == 0x3002 || last_cp == '!' as i64 || last_cp == '?' as i64 ||
-           last_cp == 0xFF01 || last_cp == 0xFF1F || last_cp == 0x2026;
+    let cp = last_codepoint(t);
+    return cp == 0x3002 || cp == '!' || cp == '?' || cp == 0xFF01 || cp == 0xFF1F || cp == 0x2026;
+}
+
+// Units that mark "3.5 万亿元" as a quantity, not a numbered title. Only units
+// that rarely begin a title: 人/年/个/元/日/名 would reject 1.1 人员管理, 2.2 年度目标.
+fn is_measure_unit_prefix(s: u8[:]) -> bool {
+    return starts_with_str(s, "%") || starts_with_str(s, "％") ||
+           starts_with_str(s, "万亿") || starts_with_str(s, "万元") ||
+           starts_with_str(s, "万人") || starts_with_str(s, "万吨") ||
+           starts_with_str(s, "亿") || starts_with_str(s, "倍") ||
+           starts_with_str(s, "公里") || starts_with_str(s, "平方米") ||
+           starts_with_str(s, "个百分点");
 }
 
 // Transcript timestamp: [00:12:33] or [1:23] at start of line.
@@ -587,9 +607,9 @@ fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
     }
     // transcript timestamps: [00:12:33]
     if is_timestamp(t) { return 2, t, true; }
-    if cjk::codepoints(t) > 45 || ends_with_sent_punct(t) { return 0, t[0..0], false; }
-    // CJK chapter markers: 第X章/节/回/幕/卷/部/編/编 -- marker char within the
-    // first few codepoints, avoiding words like 回合
+    if cjk::codepoints(t) > 45 || ends_with_period_or_ellipsis(t) { return 0, t[0..0], false; }
+    // CJK chapter markers: 第X章/节/回/幕/卷/部/編/编 -- allow ？/！ in chapter titles,
+    // avoiding words like 回合
     if starts_with_str(t, "第") {
         var j = 3;
         var hit = false;
@@ -609,9 +629,17 @@ fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
             j += n;
             if j > 15 { break; }
         }
+        // "第一章 什么是人工智能？" is a title, "第一章写得真好！" is prose: a line
+        // ending in ？ or ！ needs a space after the marker (or after 部分)
+        if hit && ends_with_sent_punct(t) {
+            if starts_with_str(t[j..], "分") { j += 3; }
+            hit = starts_with_str(t[j..], " ") || starts_with_str(t[j..], "　");
+        }
         if hit { return 1, t, true; }
     }
-    // arabic list: 1. X / 1.总则 / 1.1 范围 / 1、X (rejects 3.5万亿)
+    if starts_with_str(t, "Chapter ") || starts_with_str(t, "PART ") { return 1, t, true; }
+    if ends_with_sent_punct(t) { return 0, t[0..0], false; }
+    // arabic list: 1. X / 1.总则 / 1.1 范围 / 1、X (rejects 3.5万亿 and 3.5 万亿元)
     if t[0] >= '0' && t[0] <= '9' {
         var j = 1;
         while j < t.len && t[j] >= '0' && t[j] <= '9' { j += 1; }
@@ -624,18 +652,26 @@ fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
             }
             // multi-part numbering like 1.1 范围 or 1.1.2 范围: require space or end after digits
             var k = j;
+            var dots = 0;
             var ok_sub = true;
             while k < t.len && t[k] == '.' {
+                dots += 1;
                 k += 1;
                 var d = 0;
                 while k < t.len && t[k] >= '0' && t[k] <= '9' { d += 1; k += 1; }
                 if d == 0 { ok_sub = false; break; }
             }
-            if ok_sub && (k == t.len || t[k] == ' ') { return 2, t, true; }
+            if ok_sub && (k == t.len || t[k] == ' ') {
+                if dots == 1 && k < t.len {
+                    var m = k;
+                    while m < t.len && t[m] == ' ' { m += 1; }
+                    if is_measure_unit_prefix(t[m..]) { return 0, t[0..0], false; }
+                }
+                return 2, t, true;
+            }
         }
     }
-    // western: Chapter N / PART X / roman numerals (II.总论, I. Intro, II Methods)
-    if starts_with_str(t, "Chapter ") || starts_with_str(t, "PART ") { return 1, t, true; }
+    // western roman numerals (II.总论, I. Intro, II Methods)
     if t.len >= 2 && (t[0] == 'I' || t[0] == 'V' || t[0] == 'X') {
         var j = 0;
         while j < t.len && (t[j] == 'I' || t[j] == 'V' || t[j] == 'X') { j += 1; }
@@ -653,11 +689,7 @@ fn detect_weak(line: u8[:], prev_blank: bool, next_blank: bool) -> bool {
     if t.len == 0 { return false; }
     if !(prev_blank || next_blank) { return false; }
     if cjk::codepoints(t) > 40 { return false; }
-    var last_cp = 0;
-    var i = 0;
-    while i < t.len { let cp, n = decode_utf8(t[i..]); last_cp = cp; i += n; }
-    if last_cp == 0x3002 || last_cp == '!' as i64 || last_cp == '?' as i64 ||
-       last_cp == 0xFF01 || last_cp == 0xFF1F || last_cp == 0x2026 { return false; }
+    if ends_with_sent_punct(t) { return false; }
     if starts_with_str(t, "但是") || starts_with_str(t, "因此") ||
        starts_with_str(t, "另外") || starts_with_str(t, "而且") { return false; }
     let toks = posseg::pos_lcut(t, true);
