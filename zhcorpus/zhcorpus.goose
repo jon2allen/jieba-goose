@@ -814,13 +814,17 @@ fn cmd_sections(a: u8[:][:]) {
         print(out);
     } else {
         print("== sections ", pos[0], " ==  headings: ", secs.len, " (detector: ", detector, ")");
-        print("LVL  LINES   TOKENS  HEADING | top concepts | entities");
+        print("LVL  LINES      TOKENS  HEADING | top concepts | entities");
         i = 0;
         while i < out_level.len {
             var lb: u8[>..] = [];
             format_int(lb, out_level[i], 10, 3, ' ');
             lb.append("  ");
-            format_int(lb, out_lines[i], 10, 5, ' ');
+            var rng: u8[>..] = [];
+            format(rng, secs[i].line_lo + 1, "-", secs[i].line_hi + 1);
+            var sp = 9 - rng.len;
+            while sp > 0 { lb.append(" "); sp -= 1; }
+            lb.append(rng);
             lb.append("  ");
             format_int(lb, out_toks[i], 10, 7, ' ');
             lb.append("  ");

@@ -3,3 +3,4 @@ __pycache__/
 target/
 bench_segment
 zhcorpus/zhcorpus
+.DS_Store
