@@ -1269,10 +1269,14 @@ coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN, hmm: bool = false) y
                     prev = end_b;
                     k2 += 1;
                 }
-                if nb == 0 { break; }
+                if nb == 0 { i = j; break; }
+                if !hmm {
+                    i = start + prev;
+                    break;
+                }
                 blk_off = prev;
             }
-            i = j;
+            if hmm { i = j; }
         }
     }
 }
