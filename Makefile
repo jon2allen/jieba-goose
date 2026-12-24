@@ -3,7 +3,9 @@ CC ?= clang
 
 GOOSE_BINS = bench_segment test_segment test_posseg test_all test_tfidf
 
-.PHONY: all goose rust zhcorpus data test perf clean
+VERIFY = verify-jieba verify-posseg verify-tfidf verify-textrank verify-zhcorpus
+
+.PHONY: all goose rust zhcorpus data test perf clean $(VERIFY)
 
 all: goose zhcorpus rust
 
@@ -44,10 +46,11 @@ jieba-goose/data/finalseg_hmm.bin: scripts/gen_finalseg.py
 jieba-goose/data/idf.bin: scripts/gen_idf.py jieba/jieba/analyse/idf.txt
 	python3 scripts/gen_idf.py -o jieba-goose/data/idf.bin
 
-test:
-	python3 tests/verify_jieba.py
-	python3 tests/verify_posseg.py
-	python3 tests/verify_tfidf.py
+# The suites are independent: `make -j5 test` runs them at the same time.
+test: $(VERIFY)
+
+$(VERIFY): verify-%:
+	python3 tests/verify_$*.py
 
 perf:
 	./tests/run_perf.sh

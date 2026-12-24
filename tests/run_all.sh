@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run all hanzi parity suites + benchmarks: Goose port vs vendored jieba.
+# Run all hanzi test suites + benchmarks: Goose port vs vendored jieba.
 # Usage: tests/run_all.sh            (from anywhere; paths resolve from this script)
 #        GOOSE_CC=gcc tests/run_all.sh   build bench drivers with a chosen C
 #                                        backend (--cc clang|gcc|cc|path)
@@ -11,6 +11,9 @@ set -e
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python3 "$HERE/verify_jieba.py"
 python3 "$HERE/verify_posseg.py"
+python3 "$HERE/verify_tfidf.py"
+python3 "$HERE/verify_textrank.py"
+python3 "$HERE/verify_zhcorpus.py"
 
 echo
 echo "=== benchmarks (goose build vs python jieba) ==="

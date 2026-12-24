@@ -48,7 +48,11 @@ Individual parity suites:
 python3 tests/verify_jieba.py
 python3 tests/verify_posseg.py
 python3 tests/verify_tfidf.py
+python3 tests/verify_textrank.py
+python3 tests/verify_zhcorpus.py   # CLI behavior, no jieba comparison
 ```
+
+Or run them all at the same time with `make -j5 test`.
 
 ## License & Attribution
 

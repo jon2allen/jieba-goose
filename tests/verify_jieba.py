@@ -89,6 +89,28 @@ def check_case(goose_bin, tok_fn, name, path, dict_bin=None, hmm=False):
         report_mismatch('coro segments', want, got_coro)
     return ok_each and ok_coro
 
+def long_unpunctuated():
+    # One block far longer than the coroutine's 128-token batch: with HMM on,
+    # restarting mid-run at a batch boundary would change the Viterbi output.
+    path = os.path.join(HANZI, 'zh_text', 'zhongguo_xiaoshuo_shilue.txt')
+    text = open(path, encoding='utf-8').read()
+    return ''.join(c for c in text if '\u4e00' <= c <= '\u9fd5')[:6000]
+
+def check_widths(goose_bin, tmp):
+    # Terminal columns: han, kana, Hangul and full-width forms take 2.
+    ok = True
+    for text, want in [('abc', 3), ('汉字', 4), ('ひらがな', 8), ('カタカナ', 8),
+                       ('한국어', 6), ('，。', 4), ('a汉ひ한', 7)]:
+        path = os.path.join(tmp, 'width.txt')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        cmd = [goose_bin, 'run', os.path.join(HANZI, 'jieba-goose', 'test_segment.goose'), '--', path]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        got = int(out.split('width=', 1)[1].split()[0])
+        ok &= got == want
+        print(f'display_width {text}: {"MATCH" if got == want else "DIFF"} (want {want}, got {got})')
+    return ok
+
 def main():
     goose_bin = find_goose()
     ok = True
@@ -108,6 +130,7 @@ def main():
              '他说的确实在理，结合成分子时要注意北京大学和清华大学。\n'),
             ('coro_batch_ascii_128.txt', '今天' * 127 + 'abc123' + '今天天气真好'),
             ('coro_batch_long_240.txt', '自然语言处理' * 120 + 'Python3.12' + '山河草木'),
+            ('long_unpunctuated.txt', long_unpunctuated()),
             ('crlf_and_slashes.txt', 'C:\\new\\road\r\n  \u3000\rx\n𠮷𰻞𠀀\n'),
         ]
         all_cases = list(base_files)
@@ -116,6 +139,9 @@ def main():
             with open(p, 'w', encoding='utf-8', newline='') as f:
                 f.write(content)
             all_cases.append((fname, p))
+
+        print('=== display width ===')
+        ok &= check_widths(goose_bin, tmp)
 
         print('=== Default dict.txt (HMM=False) ===')
         for name, path in all_cases:

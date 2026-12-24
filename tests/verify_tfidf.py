@@ -2,7 +2,7 @@
 # TF-IDF parity: Goose tfidf.goose (test_tfidf.goose) vs jieba.analyse.extract_tags
 # on the zh_text battery + jieba demo strings. Compares keyword order exactly
 # and weights bit-exactly (goose emits raw f64 bits).
-import os, shutil, struct, subprocess, sys
+import os, shutil, struct, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 
@@ -66,8 +66,10 @@ def parse_sections(out):
     return secs
 
 
-def goose_keywords(goose_bin, path):
+def goose_keywords(goose_bin, path, stop_words=None):
     cmd = [goose_bin, 'run', os.path.join(HANZI, 'jieba-goose', 'test_tfidf.goose'), '--', path]
+    if stop_words:
+        cmd.append(stop_words)
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     secs = parse_sections(out)
     res = {}
@@ -144,6 +146,22 @@ def main():
                                got['tags pos allowPOS top20 weighted'], False)
         finally:
             os.unlink(tmp)
+    # Stop words loaded from a file. Last, because jieba's set is global.
+    path = os.path.join(zh_dir, 'aq_zhengchuan.txt')
+    text = open(path, encoding='utf-8').read()
+    before = [w for w, _ in py_tags(text, topK=20)]
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        sw = os.path.join(tmp_dir, 'stop_words.txt')
+        with open(sw, 'w', encoding='utf-8', newline='') as f:
+            f.write(before[0] + '\r\n' + before[1] + '\n' + before[2])
+        jieba.analyse.set_stop_words(sw)
+        got = goose_keywords(goose_bin, path, sw)
+        want = py_tags(text, topK=20)
+        if any(w in before[:3] for w, _ in want):
+            print('  [stop words] test is vacuous: jieba kept a stop word')
+            all_ok = False
+        all_ok &= compare('stop words top20', want, got['tags top20 weighted'], False)
+
     print('ALL MATCH' if all_ok else 'FAILURES PRESENT')
     sys.exit(0 if all_ok else 1)
 

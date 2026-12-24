@@ -6,6 +6,7 @@ import tfidf;
 // Dumps TF-IDF keywords for a text file in three sections, one keyword per
 // line: "word\tweight_bits" (weight as raw f64 bits, so the Python parity
 // check can compare bit-exactly), POS section adds the flag column.
+// An optional second argument is a stop-word file, one word per line.
 // Sections:
 //   --- tags top20 weighted ---
 //   --- tags all weighted ---
@@ -39,9 +40,17 @@ fn emit_pos_weight(word: u8[:], flag: const u8[:], weight: f64) {
     print(line);
 }
 
+// The file buffer dies on return, so set_stop_words must copy what it keeps.
+fn load_stop_words(path: u8[:]) {
+    var sw: u8[>..] = [];
+    if !read_file(path, sw) { print("cannot read ", path); return; }
+    tfidf::set_stop_words(sw[..]);
+}
+
 fn main() {
     var buf: u8[>..] = [];
     if !read_file(args()[1], buf) { print("cannot read"); return; }
+    if args().len >= 3 { load_stop_words(args()[2]); }
 
     print("--- tags top20 weighted ---");
     var a = tfidf::tags_weight(buf[..], 20);
