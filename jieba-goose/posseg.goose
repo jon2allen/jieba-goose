@@ -213,6 +213,7 @@ fn viterbi(h: hmm_index, d: const u8[:], cps: i64[:]) -> u8[>..] {
             if obs[y4] == 1 {
                 var best = MIN_INF;
                 var best_y0: i64 = -1;
+                let em = hmm_emit(h, d, y4, cps[t]);
                 var x2 = 0;
                 while x2 < h.n {
                     if actprev[x2] == 1 {
@@ -224,7 +225,7 @@ fn viterbi(h: hmm_index, d: const u8[:], cps: i64[:]) -> u8[>..] {
                                 if hmm_trans_tgt(h, d, e) == y4 { found = hmm_trans_prob(h, d, e); break; }
                                 e += 1;
                             }
-                            let cand = Vprev[x2] + found + hmm_emit(h, d, y4, cps[t]);
+                            let cand = Vprev[x2] + found + em;
                             if cand > best || (cand == best && x2 > best_y0) {
                                 best = cand;
                                 best_y0 = x2;
