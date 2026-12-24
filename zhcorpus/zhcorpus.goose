@@ -33,17 +33,23 @@ fn usage() {
     print("  zhcorpus sections <file> [--top N] [--json] [--body N]   (heading-aware outline)");
 }
 
-fn parse_i64(s: u8[:]) -> i64 {
+fn parse_i64_strict(s: u8[:]) -> i64, bool {
+    if s.len == 0 { return 0, false; }
     var v: i64 = 0;
     var i = 0;
     var neg = false;
-    if s.len > 0 && s[0] == '-' { neg = true; i = 1; }
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+    if s[0] == '-' {
+        neg = true;
+        i = 1;
+        if i >= s.len { return 0, false; }
+    }
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return 0, false; }
         v = v * 10 + (s[i] - '0') as i64;
         i += 1;
     }
     if neg { v = -v; }
-    return v;
+    return v, true;
 }
 
 fn has_flag(a: u8[:][:], name: u8[:]) -> bool {
@@ -72,9 +78,12 @@ fn flag_str(a: u8[:][:], name: u8[:]) -> u8[:], bool {
 }
 
 fn flag_int(a: u8[:][:], name: u8[:], def: i64) -> i64 {
+    if !has_flag(a, name) { return def; }
     let s, ok = flag_str(a, name);
-    if !ok { return def; }
-    return parse_i64(s);
+    if !ok { print("missing value for ", name); exit(1); }
+    let v, vok = parse_i64_strict(s);
+    if !vok { print("invalid integer for ", name, ": ", s); exit(1); }
+    return v;
 }
 
 // Positional arguments after index `from`, skipping known value-taking flags.
@@ -145,7 +154,7 @@ fn read_or_die(path: u8[:], buf: u8[>..]&) {
 fn cmd_segment(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 1 { print("usage: zhcorpus segment <file> [--hmm] [--count]"); return; }
+    if pos.len < 1 { print("usage: zhcorpus segment <file> [--hmm] [--count]"); exit(1); }
     var buf: u8[>..] = [];
     read_or_die(pos[0], buf);
     let hmm = has_flag(a, "--hmm");
@@ -158,7 +167,7 @@ fn cmd_segment(a: u8[:][:]) {
 fn cmd_stats(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 1 { print("usage: zhcorpus stats <file>"); return; }
+    if pos.len < 1 { print("usage: zhcorpus stats <file>"); exit(1); }
     var buf: u8[>..] = [];
     read_or_die(pos[0], buf);
     let words = cjk::lcut(buf[..]);
@@ -173,7 +182,7 @@ fn cmd_stats(a: u8[:][:]) {
 fn cmd_grep(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 2 { print("usage: zhcorpus grep <file> <keyword> [--context N] [--raw]"); return; }
+    if pos.len < 2 { print("usage: zhcorpus grep <file> <keyword> [--context N] [--raw]"); exit(1); }
     let ctx = flag_int(a, "--context", 3);
     let raw = has_flag(a, "--raw");
     var buf: u8[>..] = [];
@@ -232,7 +241,6 @@ fn analyze_rows(text: u8[:], ctx_w: i64, hmm: bool, pool: u8[>..]&, rows: Concep
     var names = dictionary<const u8[:], bool> {};
     var nouns = dictionary<const u8[:], bool> {};
     var attrs = dictionary<const u8[:], bool> {};
-    var ctx_rows: CtxRow[>..] = [];
     var starts: i64[>..] = [];
     var off: i64 = 0;
     var i = 0;
@@ -390,7 +398,7 @@ fn emit_json_str_array(out: u8[>..]&, rows: const StrRow[:]) {
 fn cmd_analyze(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 1 { print("usage: zhcorpus analyze <file> [--top N] [--context N] [--json] [--nohmm]"); return; }
+    if pos.len < 1 { print("usage: zhcorpus analyze <file> [--top N] [--context N] [--json] [--nohmm]"); exit(1); }
     var buf: u8[>..] = [];
     read_or_die(pos[0], buf);
     emit_analysis(buf[..], pos[0], flag_int(a, "--top", 10), flag_int(a, "--context", 5),
@@ -400,7 +408,7 @@ fn cmd_analyze(a: u8[:][:]) {
 fn cmd_topic(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 1 { print("usage: zhcorpus topic <file> [--sample PCT] [--top N] [--json]"); return; }
+    if pos.len < 1 { print("usage: zhcorpus topic <file> [--sample PCT] [--top N] [--json]"); exit(1); }
     let pct = flag_int(a, "--sample", 30);
     if pct < 10 || pct > 50 { print("sample must be between 10 and 50"); exit(1); }
     var buf: u8[>..] = [];
@@ -491,16 +499,54 @@ fn is_cn_numeral_cp(cp: i64) -> bool {
 
 fn starts_with_str(s: u8[:], p: u8[:]) -> bool { starts_with(s, p) }
 
+fn is_all_eq(s: u8[:]) -> bool {
+    var i = 0;
+    while i < s.len { if s[i] != '=' { return false; } i += 1; }
+    return true;
+}
+
+fn ends_with_sent_punct(t: u8[:]) -> bool {
+    var last_cp = 0;
+    var i = 0;
+    while i < t.len { let cp, n = decode_utf8(t[i..]); last_cp = cp; i += n; }
+    return last_cp == 0x3002 || last_cp == '!' as i64 || last_cp == '?' as i64 ||
+           last_cp == 0xFF01 || last_cp == 0xFF1F || last_cp == 0x2026;
+}
+
+// Transcript timestamp: [00:12:33] or [1:23] at start of line.
+fn is_timestamp(t: u8[:]) -> bool {
+    if t.len < 5 || t[0] != '[' { return false; }
+    var i = 1;
+    var d1 = 0;
+    while i < t.len && t[i] >= '0' && t[i] <= '9' { d1 += 1; i += 1; }
+    if d1 == 0 || i >= t.len || t[i] != ':' { return false; }
+    i += 1;
+    var d2 = 0;
+    while i < t.len && t[i] >= '0' && t[i] <= '9' { d2 += 1; i += 1; }
+    if d2 == 0 { return false; }
+    if i < t.len && t[i] == ':' {
+        i += 1;
+        var d3 = 0;
+        while i < t.len && t[i] >= '0' && t[i] <= '9' { d3 += 1; i += 1; }
+        if d3 == 0 { return false; }
+    }
+    return i < t.len && t[i] == ']';
+}
+
 // Strong heading patterns. Returns level, title, ok.
 fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
     let t = trim_line(line);
     if t.len == 0 { return 0, t[0..0], false; }
-    // wrapped titles: === X === or = X =
+    // wrapped titles: === X === or = X = (reject divider lines like ==========)
     if t.len >= 6 && starts_with(t, "===") && t[t.len - 3..] == "===" {
-        return 1, trim_line(t[3..t.len - 3]), true;
+        let inner = trim_line(t[3..t.len - 3]);
+        if inner.len > 0 && !is_all_eq(inner) { return 1, inner, true; }
+        return 0, t[0..0], false;
     }
     if t.len >= 3 && t[0] == '=' && t[t.len - 1] == '=' {
-        return 1, trim_line(t[1..t.len - 1]), true;
+        let inner = trim_line(t[1..t.len - 1]);
+        if inner.len > 0 && !is_all_eq(inner) { return 1, inner, true; }
+        return 0, t[0..0], false;
     }
     // markdown headers
     if t[0] == '#' {
@@ -510,53 +556,93 @@ fn detect_strong(line: u8[:]) -> i64, const u8[:], bool {
             return min(n, 6), trim_line(t[n..]), true;
         }
     }
-    // CJK chapter markers: 第X章/节/回/幕/卷/部 -- marker char within the
-    // first few codepoints, so prose starting with 第... is not a heading
-    if starts_with_str(t, "第") {
-        var j = 3;
-        var hit = false;
-        while j < t.len && !hit {
-            let cp, n = decode_utf8(t[j..]);
-            if cp == 0x7AE0 || cp == 0x8282 || cp == 0x56DE || cp == 0x5E55 ||
-               cp == 0x5377 || cp == 0x90E8 || cp == 0x7DE8 { hit = true; }
-            j += n;
-            if j > 15 { break; }
-        }
-        if hit { return 1, t, true; }
-    }
-    // CJK list markers: 一、X ... 十、X, （一）X -- the 、 must appear early,
-    // so ordinary paragraphs containing 、 are not mistaken for headings
+    // CJK list markers: 一、X ... 十、X, （一）X -- only numerals before 、 or ）
     if t.len > 3 {
         let cp0, _n0 = decode_utf8(t);
-        if is_cn_numeral_cp(cp0) || cp0 == 0xFF08 {
+        if is_cn_numeral_cp(cp0) {
             var j = _n0;
             var hits = 0;
             while j < t.len && hits == 0 {
                 let cp, n = decode_utf8(t[j..]);
                 if cp == 0x3001 { hits = 1; }
+                else if !is_cn_numeral_cp(cp) { break; }
+                j += n;
+                if j > 12 { break; }
+            }
+            if hits == 1 { return 2, t, true; }
+        } else if cp0 == 0xFF08 {
+            var j = _n0;
+            var saw_num = false;
+            var hits = 0;
+            while j < t.len && hits == 0 {
+                let cp, n = decode_utf8(t[j..]);
+                if is_cn_numeral_cp(cp) { saw_num = true; }
+                else if saw_num && cp == 0xFF09 { hits = 1; }
+                else { break; }
                 j += n;
                 if j > 12 { break; }
             }
             if hits == 1 { return 2, t, true; }
         }
     }
-    // arabic list: 1. X / 1、X
+    // transcript timestamps: [00:12:33]
+    if is_timestamp(t) { return 2, t, true; }
+    if cjk::codepoints(t) > 45 || ends_with_sent_punct(t) { return 0, t[0..0], false; }
+    // CJK chapter markers: 第X章/节/回/幕/卷/部/編/编 -- marker char within the
+    // first few codepoints, avoiding words like 回合
+    if starts_with_str(t, "第") {
+        var j = 3;
+        var hit = false;
+        while j < t.len && !hit {
+            let cp, n = decode_utf8(t[j..]);
+            if cp == 0x7AE0 || cp == 0x8282 || cp == 0x5E55 ||
+               cp == 0x5377 || cp == 0x90E8 || cp == 0x7DE8 || cp == 0x7F16 {
+                hit = true;
+            } else if cp == 0x56DE {
+                if j + n < t.len {
+                    let ncp, _nn = decode_utf8(t[j + n..]);
+                    if ncp != 0x5408 { hit = true; }
+                } else {
+                    hit = true;
+                }
+            }
+            j += n;
+            if j > 15 { break; }
+        }
+        if hit { return 1, t, true; }
+    }
+    // arabic list: 1. X / 1.总则 / 1.1 范围 / 1、X (rejects 3.5万亿)
     if t[0] >= '0' && t[0] <= '9' {
         var j = 1;
         while j < t.len && t[j] >= '0' && t[j] <= '9' { j += 1; }
-        if j < t.len && (t[j] == '.' || contains_cp(t[j..], "、")) {
+        if j < t.len && starts_with_str(t[j..], "、") {
             return 2, t, true;
         }
+        if j < t.len && t[j] == '.' {
+            if j + 1 == t.len || t[j + 1] < '0' || t[j + 1] > '9' {
+                return 2, t, true;
+            }
+            // multi-part numbering like 1.1 范围 or 1.1.2 范围: require space or end after digits
+            var k = j;
+            var ok_sub = true;
+            while k < t.len && t[k] == '.' {
+                k += 1;
+                var d = 0;
+                while k < t.len && t[k] >= '0' && t[k] <= '9' { d += 1; k += 1; }
+                if d == 0 { ok_sub = false; break; }
+            }
+            if ok_sub && (k == t.len || t[k] == ' ') { return 2, t, true; }
+        }
     }
-    // western: Chapter N / PART X / roman numerals
+    // western: Chapter N / PART X / roman numerals (II.总论, I. Intro, II Methods)
     if starts_with_str(t, "Chapter ") || starts_with_str(t, "PART ") { return 1, t, true; }
     if t.len >= 2 && (t[0] == 'I' || t[0] == 'V' || t[0] == 'X') {
         var j = 0;
         while j < t.len && (t[j] == 'I' || t[j] == 'V' || t[j] == 'X') { j += 1; }
-        if j == t.len || (j < t.len && (t[j] == '.' || t[j] == ' ')) { return 1, t, true; }
+        if j == t.len || (j < t.len && ((t[j] == '.' && (j + 1 == t.len || t[j + 1] == ' ' || t[j + 1] >= 0x80)) || (j >= 2 && t[j] == ' '))) {
+            return 1, t, true;
+        }
     }
-    // transcript timestamps: [00:12:33]
-    if t[0] == '[' && contains_cp(t, ":]") { return 2, t, true; }
     return 0, t[0..0], false;
 }
 
@@ -597,10 +683,45 @@ fn norm_title(s: u8[:]) -> u8[>..] {
     return out;
 }
 
+// First offset >= from that follows a sentence end or newline, looking at most
+// `limit` bytes ahead; otherwise the next code point boundary.
+fn next_break(s: u8[:], from: i64, limit: i64) -> i64 {
+    if from <= 0 { return 0; }
+    var i = from;
+    while i < s.len && (s[i] & 0xC0) == 0x80 { i += 1; }
+    let fallback = min(i, s.len);
+    while i < s.len && i < from + limit {
+        let cp, n = decode_utf8(s[i..]);
+        i += n;
+        if cp == '\n' || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F { return i; }
+    }
+    return fallback;
+}
+
+// Append about `budget` bytes of s to out as evenly spaced windows, so long
+// lines are sampled as fairly as short ones.
+fn sample_windows(s: u8[:], budget: i64, out: u8[>..]&) {
+    let windows = 20;
+    let win = budget / windows;
+    var prev = 0;
+    var w = 0;
+    while w < windows {
+        let at = w * s.len / windows;
+        let lo = max(prev, next_break(s, at, win));
+        let hi = max(lo, next_break(s, at + win, win));
+        if hi > lo {
+            out.append(s[lo..hi]);
+            out.append("\n");
+        }
+        prev = hi;
+        w += 1;
+    }
+}
+
 fn cmd_sections(a: u8[:][:]) {
     var pos: u8[:][>..] = [];
     positionals(a, 2, pos);
-    if pos.len < 1 { print("usage: zhcorpus sections <file> [--top N] [--json] [--body N]"); return; }
+    if pos.len < 1 { print("usage: zhcorpus sections <file> [--top N] [--json] [--body N]"); exit(1); }
     let top_n = flag_int(a, "--top", 5);
     let as_json = has_flag(a, "--json");
     let body_n = flag_int(a, "--body", -1);
@@ -651,41 +772,78 @@ fn cmd_sections(a: u8[:][:]) {
         if strong[i] { strong_n += 1; } else if weak[i] { weak_n += 1; }
         i += 1;
     }
+    var body_heads = 0;
+    i = head5;
+    while i < total {
+        if strong[i] || weak[i] { body_heads += 1; }
+        i += 1;
+    }
     var detector = "pattern";
-    if strong_n > 0 {
+    if has_toc && body_heads == 0 {
+        // locate TOC entries in the body by normalized substring
+        detector = "toc";
+        var found: bool[>..] = [];
+        var found_n = 0;
         i = 0;
+        while i < head5 { found.push(false); i += 1; }
+        i = head5;
         while i < total {
-            if strong[i] { heads.push(i); }
+            let nt = norm_title(trim_line(lines[i]));
+            if nt.len > 0 {
+                var e = 0;
+                while e < head5 {
+                    if strong[e] || weak[e] {
+                        let et = norm_title(title[e]);
+                        if et.len > 0 && find(nt[..], et[..]) >= 0 {
+                            heads.push(i);
+                            if !found[e] { found[e] = true; found_n += 1; }
+                            break;
+                        }
+                    }
+                    e += 1;
+                }
+            }
             i += 1;
         }
-    } else if weak_n >= 3 {
-        detector = "heuristic";
+        // a few passing mentions of early headings do not make them a TOC
+        if found_n < 5 { heads.clear(); }
+    }
+    // Table-of-contents entries: early headings whose text recurs as a later
+    // heading. Early headings that occur only once are real sections.
+    var toc_entry: bool[>..] = [];
+    var toc_repeats = 0;
+    i = 0;
+    while i < total {
+        var repeats = false;
+        if has_toc && i < head5 && (strong[i] || weak[i]) {
+            let et = norm_title(trim_line(lines[i]));
+            var e = head5;
+            while e < total && !repeats {
+                if strong[e] == strong[i] && weak[e] == weak[i] {
+                    let bt = norm_title(trim_line(lines[e]));
+                    if bt[..] == et[..] { repeats = true; }
+                }
+                e += 1;
+            }
+        }
+        if repeats { toc_repeats += 1; }
+        toc_entry.push(repeats);
+        i += 1;
+    }
+    let skip_toc = toc_repeats >= 5;
+    if heads.len == 0 && strong_n > 0 {
+        detector = "pattern";
         i = 0;
         while i < total {
-            if weak[i] { heads.push(i); }
+            if strong[i] && !(skip_toc && toc_entry[i]) { heads.push(i); }
             i += 1;
         }
     }
-    if heads.len == 0 && has_toc {
-        // locate TOC entries in the body by normalized substring
-        detector = "toc";
-        i = head5;
+    if heads.len == 0 && weak_n >= 3 {
+        detector = "heuristic";
+        i = 0;
         while i < total {
-            if strong[i] || weak[i] {
-                heads.push(i);
-            } else {
-                let nt = norm_title(trim_line(lines[i]));
-                if nt.len > 0 {
-                    var e = 0;
-                    while e < head5 {
-                        if (strong[e] || weak[e]) {
-                            let et = norm_title(title[e]);
-                            if et.len > 0 && find(nt[..], et[..]) >= 0 { heads.push(i); break; }
-                        }
-                        e += 1;
-                    }
-                }
-            }
+            if weak[i] && !(skip_toc && toc_entry[i]) { heads.push(i); }
             i += 1;
         }
     }
@@ -745,34 +903,34 @@ fn cmd_sections(a: u8[:][:]) {
         var body: u8[>..] = [];
         body.append(buf[lo_b..hi_b]);
         var nlines = sc.line_hi - sc.line_lo + 1;
-        // cap ~3000 tokens: stratified line sample within the section
+        // cap concept/entity analysis of long sections at ~20 KB, sampled evenly
+        // across the whole section; the token count stays exact
         var ntok = cjk::lcut(body[..], true).len;
-        if ntok > 3000 {
+        if ntok > 3000 && body.len > 20000 {
             var keep: u8[>..] = [];
-            let step = max(1, nlines / 150);
-            k = 0;
-            while k < nlines && keep.len < 20000 {
-                keep.append(lines[sc.line_lo + k]);
-                keep.append("\n");
-                k += step;
-            }
+            sample_windows(body[..], 20000, keep);
             body.clear();
             body.append(keep[..]);
         }
         let clo = all_concepts.len;
         let nlo = all_names.len;
-        let ctoks = analyze_rows(body[..], 5, true, pool, all_concepts, all_names, snouns, sattrs, sctx);
+        let _ctoks = analyze_rows(body[..], 5, true, pool, all_concepts, all_names, snouns, sattrs, sctx);
         sort(all_concepts[clo..]) { a, b => a.count > b.count || (a.count == b.count && compare(a.word, b.word) < 0) };
         sort(all_names[nlo..]) { a, b => compare(a.s, b.s) < 0 };
         out_level.push(sc.level);
         out_title.push(sc.title);
         out_lines.push(nlines);
-        out_toks.push(ctoks);
+        out_toks.push(ntok);
         out_clo.push(clo);
         out_chi.push(all_concepts.len);
         out_nlo.push(nlo);
         out_nhi.push(all_names.len);
         i += 1;
+    }
+
+    if body_n >= 0 && body_n >= out_level.len {
+        print("section index out of range: ", body_n);
+        exit(1);
     }
 
     if as_json {
@@ -810,7 +968,23 @@ fn cmd_sections(a: u8[:][:]) {
             out.append("]}");
             i += 1;
         }
-        out.append("]}");
+        out.append("]");
+        if body_n >= 0 {
+            let sc = secs[body_n];
+            var lo_b = 0;
+            var k = 0;
+            while k < sc.line_lo { lo_b += lines[k].len + 1; k += 1; }
+            var hi_b = buf.len;
+            if sc.line_hi + 1 < total {
+                hi_b = lo_b;
+                k = sc.line_lo;
+                while k <= sc.line_hi { hi_b += lines[k].len + 1; k += 1; }
+                hi_b -= 1;
+            }
+            out.append(", ");
+            json::format_key(out, "body"); json::format_string(out, buf[lo_b..hi_b]);
+        }
+        out.append("}");
         print(out);
     } else {
         print("== sections ", pos[0], " ==  headings: ", secs.len, " (detector: ", detector, ")");
@@ -845,20 +1019,28 @@ fn cmd_sections(a: u8[:][:]) {
             print(lb);
             i += 1;
         }
-        if body_n >= 0 && body_n < out_level.len {
+        if body_n >= 0 {
+            if body_n >= out_level.len { print("section index out of range: ", body_n); exit(1); }
             let sc = secs[body_n];
             var lo_b = 0;
             var k = 0;
             while k < sc.line_lo { lo_b += lines[k].len + 1; k += 1; }
+            var hi_b = buf.len;
+            if sc.line_hi + 1 < total {
+                hi_b = lo_b;
+                k = sc.line_lo;
+                while k <= sc.line_hi { hi_b += lines[k].len + 1; k += 1; }
+                hi_b -= 1;
+            }
             print("--- section ", body_n, " body ---");
-            print(buf[lo_b..]);
+            print(buf[lo_b..hi_b]);
         }
     }
 }
 
 fn main() {
     let a = args();
-    if a.len < 2 { usage(); return; }
+    if a.len < 2 { usage(); exit(1); }
     let cmd = a[1];
     if cmd == "segment" { cmd_segment(a[..]); }
     else if cmd == "stats" { cmd_stats(a[..]); }
@@ -866,5 +1048,5 @@ fn main() {
     else if cmd == "analyze" { cmd_analyze(a[..]); }
     else if cmd == "topic" { cmd_topic(a[..]); }
     else if cmd == "sections" { cmd_sections(a[..]); }
-    else { print("unknown command: ", cmd); usage(); }
+    else { print("unknown command: ", cmd); usage(); exit(1); }
 }
