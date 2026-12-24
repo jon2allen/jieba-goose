@@ -34,9 +34,15 @@ fn is_wide_punct(cp: i64) -> bool {
     (cp >= 0xFFE0 && cp <= 0xFFE6) || cp == 0x30FB
 }
 
+fn is_wide_kana_hangul(cp: i64) -> bool {
+    (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+    (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x3130 && cp <= 0x318F) ||
+    (cp >= 0xAC00 && cp <= 0xD7AF)
+}
+
 fn char_width(cp: i64) -> i64 {
     if is_zero_width(cp) { 0 }
-    else if is_han(cp) || is_wide_punct(cp) { 2 }
+    else if is_han(cp) || is_wide_punct(cp) || is_wide_kana_hangul(cp) { 2 }
     else { 1 }
 }
 
@@ -1232,32 +1238,41 @@ coro fn segments(s: const u8[:], d: const u8[:] = DICT_BIN, hmm: bool = false) y
                 j += n2;
             }
             let blk = s[start..j];
-            var nb = 0;
-            {
-                let B = blk.len;
-                var route: route_entry[>..] = [];
-                var k = 0;
-                while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
-                if use_ud {
-                    dp_block_ud(blk, d, ix, default_dict, route[..]);
-                } else {
-                    dp_block(blk, d, ix, route[..]);
+            var blk_off = 0;
+            while blk_off < blk.len {
+                var nb = 0;
+                {
+                    let B = blk.len;
+                    var route: route_entry[>..] = [];
+                    var k = 0;
+                    while k <= B { route.push(route_entry { 0.0, 0 }); k += 1; }
+                    if use_ud {
+                        dp_block_ud(blk, d, ix, default_dict, route[..]);
+                    } else {
+                        dp_block(blk, d, ix, route[..]);
+                    }
+                    var cur = 0;
+                    walk_route(blk, route[..], hmm, ix, default_dict) { w =>
+                        let nxt = cur + w.len;
+                        if cur >= blk_off && nb < 128 {
+                            ends[nb] = nxt as u32;
+                            nb += 1;
+                        }
+                        cur = nxt;
+                    };
                 }
-                var cur = 0;
-                walk_route(blk, route[..], hmm, ix, default_dict) { w =>
-                    if nb < 128 { ends[nb] = (cur + w.len) as u32; nb += 1; }
-                    cur += w.len;
-                };
+                var prev = blk_off;
+                var k2 = 0;
+                while k2 < nb {
+                    let end_b: i64 = ends[k2];
+                    yield blk[prev..end_b];
+                    prev = end_b;
+                    k2 += 1;
+                }
+                if nb == 0 { break; }
+                blk_off = prev;
             }
-            var prev = 0;
-            var k2 = 0;
-            while k2 < nb {
-                let end_b: i64 = ends[k2];
-                yield blk[prev..end_b];
-                prev = end_b;
-                k2 += 1;
-            }
-            i = start + prev;
+            i = j;
         }
     }
 }

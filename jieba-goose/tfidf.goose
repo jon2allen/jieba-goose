@@ -79,7 +79,7 @@ fn idf_of(ix: idf_index, d: const u8[:], w: u8[:]) -> f64 {
 // ---------------------------------------------------------- stop words ---
 
 // jieba.analyse.tfidf.KeywordExtractor.STOP_WORDS ("that" is listed twice in
-// the Python set; deduped here). Runtime additions go to extra_stop_words.
+// the Python set; deduped here). Runtime additions go to extra_stop_pool / extra_stop_spans.
 fn base_stop_words() -> const u8[:][>..] {
     var s: const u8[:][>..] = [];
     s.push("the"); s.push("of"); s.push("is"); s.push("and"); s.push("to");
@@ -92,9 +92,11 @@ fn base_stop_words() -> const u8[:][>..] {
     return s;
 }
 
-var extra_stop_words: const u8[:][>..] = [];
+struct stop_span { lo: i64, hi: i64 }
+var extra_stop_pool: u8[>..] = [];
+var extra_stop_spans: stop_span[>..] = [];
 
-// jieba.analyse.set_stop_words: add every line of a stop-word file.
+// jieba.analyse.set_stop_words: copy every line of a stop-word file.
 fn set_stop_words(text: u8[:]) {
     var start = 0;
     var i = 0;
@@ -102,7 +104,9 @@ fn set_stop_words(text: u8[:]) {
         if i == text.len || text[i] == '\n' {
             var line = text[start..i];
             if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
-            extra_stop_words.push(line);
+            let lo = extra_stop_pool.len;
+            extra_stop_pool.append(line);
+            extra_stop_spans.push(stop_span { lo: lo, hi: extra_stop_pool.len });
             start = i + 1;
         }
         i += 1;
@@ -131,8 +135,9 @@ fn is_stop_word(w: u8[:]) -> bool {
         k += 1;
     }
     var j = 0;
-    while j < extra_stop_words.len {
-        if compare(extra_stop_words[j], lw[..]) == 0 { return true; }
+    while j < extra_stop_spans.len {
+        let sp = extra_stop_spans[j];
+        if compare(extra_stop_pool[sp.lo..sp.hi], lw[..]) == 0 { return true; }
         j += 1;
     }
     return false;
@@ -273,7 +278,8 @@ fn tags(s: u8[:]) -> const u8[:][>..] {
 }
 
 fn tags_topk(s: u8[:], topk: i64) -> const u8[:][>..] {
-    let es = compute(s, false, extra_stop_words[..0], false);
+    var empty: const u8[:][>..] = [];
+    let es = compute(s, false, empty[..], false);
     var out: const u8[:][>..] = [];
     let n = topn(topk, es.len);
     var k = 0;
@@ -283,7 +289,8 @@ fn tags_topk(s: u8[:], topk: i64) -> const u8[:][>..] {
 
 // extract_tags(..., withWeight=True): (word, weight) pairs.
 fn tags_weight(s: u8[:], topk: i64 = 20) -> kw_weight[>..] {
-    let es = compute(s, false, extra_stop_words[..0], false);
+    var empty: const u8[:][>..] = [];
+    let es = compute(s, false, empty[..], false);
     var out: kw_weight[>..] = [];
     let n = topn(topk, es.len);
     var k = 0;
