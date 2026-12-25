@@ -19,8 +19,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dict', default='jieba/jieba/dict.txt')
     ap.add_argument('--big', action='store_true', help='use extra_dict/dict.txt.big')
-    ap.add_argument('-o', '--out', default='jieba-goose/data/dict.bin')
+    ap.add_argument('-o', '--out', default=None,
+                    help='output path (default: jieba-goose/data/dict.bin for default dict)')
     args = ap.parse_args()
+    if args.out is None:
+        if args.big or args.dict != ap.get_default('dict'):
+            ap.error('-o is required with --big or --dict')
+        args.out = 'jieba-goose/data/dict.bin'
     if args.big:
         args.dict = 'jieba/extra_dict/dict.txt.big'
 
