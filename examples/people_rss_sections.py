@@ -1,7 +1,24 @@
 #!/usr/bin/env python3
-"""Fetch People's Daily RSS, convert to sectioned text (`# People's Daily YYYY-MM-DD`
+"""Fetch People's Daily RSS, convert it to sectioned text (`# People's Daily YYYY-MM-DD`
 + `## <title>`), and run `zhcorpus sections`.
+
+Without any options, writes the sectioned text to a temporary directory
+(removed on exit) and prints the `zhcorpus` output to the screen.
 """
+# Usage:
+#   # Write to a temp directory and print `zhcorpus sections` output to stdout:
+#   python3 examples/people_rss_sections.py
+#
+#   # Adjust how many top concepts are shown per section (default: 5):
+#   python3 examples/people_rss_sections.py --top 10
+#
+#   # Save people_daily_YYYY-MM-DD.txt and people_daily_sections_YYYY-MM-DD.txt to a folder:
+#   python3 examples/people_rss_sections.py -o ./out --top 10
+#
+# Notes:
+#   - Automatically runs `make -C <repo> zhcorpus` if `./zhcorpus/zhcorpus` is missing.
+#   - With -o/--out-dir, output files are saved to that directory and only their
+#     paths are printed (instead of dumping the full sections table to stdout).
 import argparse
 import html
 import os
@@ -85,8 +102,19 @@ def run(out_dir: str | None, top: int):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("-o", "--out-dir", help="directory to save people_daily.txt and people_daily_sections.txt")
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument(
+        "-o",
+        "--out-dir",
+        help=(
+            "directory to save people_daily_YYYY-MM-DD.txt and "
+            "people_daily_sections_YYYY-MM-DD.txt (default: write to a temp "
+            "directory and print zhcorpus output to stdout)"
+        ),
+    )
     ap.add_argument("--top", type=int, default=5, help="number of top concepts per section (default: 5)")
     args = ap.parse_args()
     run(args.out_dir, args.top)
