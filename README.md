@@ -34,6 +34,57 @@ fn main() {
 }
 ```
 
+## zhcorpus: Chinese Corpus Analysis CLI
+
+`zhcorpus` (`zhcorpus/zhcorpus.goose`) is a standalone native CLI built on `jieba-goose` with no Python runtime dependencies. Build it with `make zhcorpus` (produces `./zhcorpus/zhcorpus`).
+
+What it can do for you:
+
+- **`sections <file> [--top N] [--json] [--body N]`** - Turns long Chinese documents into a structured outline (`LVL`, `LINES` range, `TOKENS`, heading title, top concepts, and named entities), detecting CJK/numbered/markdown headings, weak title lines, or tables of contents (with fixed-size chunk fallback). Use `--body N` to pull out a single section without loading the entire document, or `--json` for scripts/LLM pipelines (see [examples/people_rss_sections.py](examples/people_rss_sections.py)).
+- **`analyze <file> [--top N] [--context N] [--json] [--nohmm]`** - Extracts top concepts and named entities across a document, with optional surrounding context lines (`--context N`).
+- **`topic <file> [--sample PCT] [--top N] [--json]`** - Summarizes topics over a stratified line sample for quick previews of large texts.
+- **`grep <file> <kw> [--context N] [--raw]`** - Whole-token Chinese search (using `jieba` segmentation so searching a word avoids partial-token false hits; pass `--raw` for plain substring search).
+- **`stats <file>`** - Reports bytes, UTF-8 codepoints, segmented words, and line counts.
+- **`segment <file> [--hmm] [--count]`** - Streams segmented tokens one per line, or prints the total token count (`--count`).
+
+Example:
+
+```sh
+make zhcorpus
+./zhcorpus/zhcorpus sections zh_text/gov_report_2025.txt --top 3
+./zhcorpus/zhcorpus sections zh_text/gov_report_2025.txt --body 1
+./zhcorpus/zhcorpus grep zh_text/gov_report_2025.txt 经济 --context 1
+./zhcorpus/zhcorpus analyze zh_text/aq_zhengchuan.txt --top 10 --context 1
+```
+
+## Performance
+
+Measured on Apple M4 (macOS) with `goose build --cc clang`, `cargo build --release`, and Python `jieba` 0.42.1. Wall-clock times are whole-process minimums (including process startup and dictionary load); peak RSS is from `/usr/bin/time -l`.
+
+### Segmentation (`HMM=False`, Goose vs Rust `jieba-rs` vs Python `jieba`)
+
+| Text | Size | Tokens | Goose (ms / MB / tok/s) | Rust `jieba-rs` (ms / MB) | Python `jieba` (ms / MB) |
+| --- | ---: | ---: | --- | --- | --- |
+| `gov_report_2025.txt` | 53.0 KB | 10,003 | **9.7 ms** / 8.8 MB / 1,026k/s | 45.9 ms / 46.4 MB | 273.0 ms / 92.5 MB |
+| `aq_zhengchuan.txt` | 65.1 KB | 17,162 | **8.9 ms** / 8.8 MB / 1,936k/s | 46.1 ms / 46.7 MB | 276.0 ms / 93.0 MB |
+| `cold_southern_springs.txt` | 142.8 KB | 32,799 | **18.5 ms** / 8.9 MB / 1,772k/s | 46.3 ms / 49.0 MB | 295.4 ms / 94.2 MB |
+| `lotus_sutra.txt` | 261.7 KB | 83,989 | **21.8 ms** / 8.9 MB / 3,855k/s | 46.3 ms / 51.5 MB | 319.9 ms / 99.2 MB |
+| `zhongguo_xiaoshuo_shilue.txt` | 643.8 KB | 203,875 | **54.3 ms** / 9.3 MB / 3,753k/s | 49.1 ms / 58.1 MB | 416.5 ms / 108.5 MB |
+
+Because `dict.bin` is embedded directly in `.rodata`, Goose binaries start up in single-digit milliseconds and hold ~8.8-9.3 MB peak RSS across these corpora (~5× less memory than `jieba-rs` and ~10× less than Python `jieba`).
+
+### `zhcorpus` CLI
+
+| Text | Size | `stats` | `grep` | `topic` | `sections` (Peak RSS) | `analyze` |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `gov_report_2025.txt` | 53.0 KB | 9.0 ms | 8.9 ms | 7.5 ms | 24.5 ms (11.3 MB) | 17.0 ms |
+| `aq_zhengchuan.txt` | 65.1 KB | 9.1 ms | 9.2 ms | 16.4 ms | 57.3 ms (11.2 MB) | 47.3 ms |
+| `cold_southern_springs.txt` | 142.8 KB | 19.0 ms | 19.8 ms | 27.6 ms | 96.8 ms (11.7 MB) | 78.2 ms |
+| `lotus_sutra.txt` (Traditional) | 261.7 KB | 23.0 ms | 23.4 ms | 956.2 ms | 3,563.6 ms (12.3 MB) | 3,439.5 ms |
+| `zhongguo_xiaoshuo_shilue.txt` (Traditional) | 643.8 KB | 58.7 ms | 62.1 ms | 2,017.8 ms | 1,801.1 ms (14.0 MB) | 6,842.5 ms |
+
+On modern simplified texts, all `zhcorpus` commands finish in under 100 ms at ~11-12 MB RSS. On Traditional/classical texts (`lotus_sutra.txt`, `zhongguo_xiaoshuo_shilue.txt`), characters absent from the default simplified dictionary trigger POS HMM Viterbi search during `topic`, `sections`, and `analyze` (pass `--nohmm` to `analyze` when POS HMM guessing isn't needed).
+
 ## Testing & Benchmarks
 
 Run the parity suites (against vendored `jieba`) and benchmarks:
